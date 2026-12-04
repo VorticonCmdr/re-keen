@@ -103,7 +103,17 @@ Original scope:
 - Not needed: switches, bridges, the light switch and dark levels are dead code
   in Keen 1.
 
-## Phase 5: Presentation
+## Phase 5: Presentation — done
+
+Every screen was compared with the original in DOSBox: the title, menu,
+story, help, previews, high scores, prompts, cheats, game over with name
+entry and the whole finale are pixel-identical apart from animation phase.
+SCORES.CK1 comes out byte-identical. The shells keep written files in local
+storage (web) or `GAME_DIR/saves` (desktop). Every sound the original plays
+is triggered; the seven unused ones are never played by the original either.
+
+Original scope:
+
 
 - Startup: the intro (logo rising over the starfield) on LEVEL90, then the
   attract loop of title, credits and high scores with palette fades.

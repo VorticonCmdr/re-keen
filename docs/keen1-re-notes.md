@@ -499,7 +499,6 @@ scroll y by dy when dy > 0 and Keen.y - scrollY > 0x7000 (112 px), or dy < 0 and
 * FUN_30b0 / FUN_3254 (push Keen out of / stand on another object, sets riding 7fdc, 3d1c->38e3, 3f4f->40dd) have
   no callers found (code or pointer bytes) — leftover, ignore.
 * 7d52 has no writer (debug flag?).
-* Exact contents of C+T+Space cheat (0dd0) not checked.
 * Frame length is 6 tics only when the machine renders a frame in < 41 ms (true for DOSBox at normal cycles);
   the physics is frame-rate dependent through the integrator quirk.
 * The double input read in 3f4f — assumed irrelevant.
@@ -1623,7 +1622,8 @@ Waits for any key (`FUN_bb70(0)`), then full redraw. Note glyph 0xa0 cells form 
 * **Sound** (F2): `(13,1)` `Sound (Y/N)?` -> N off, Y on, other keys leave it unchanged.
 * **Cheat** C+T+Space (scan 0x2e,0x14,0x39 all held): `(26,4)` `DS:1da0` / `You just got
   a pogo stick,` / `all the key cards, and` / `lots of ray gun charges.`; sets pogo, all 4 keycards, ammo
-  **= 100** (not +100). Because Space is held, the status screen follows immediately.
+  **= 100** (not +100). The window shows the prompt cursor and closes on a key; the status screen
+  follows only if Space is still held then (checked in DOSBox: released Space, no status screen).
 * **God mode** G+O+D (0x22,0x18,0x20): `(20,1)` `DS:1ea8` / `DS:1eb9`, toggles
   `DS:6c22`.
 * **Save** (F5) only on the world map (`DS:a47c` set in the map loop), else `(22,3)` `DS:3112` /
@@ -1656,13 +1656,17 @@ written **into the LEVEL90 tile plane** at screen tile columns 14,15,16,17 (x=22
 #### Game over / entry `FUN_8b87` (after the last life, after quitting to title, and after the finale)
 Rank = first i with score > entry i (strictly). Scroll snapped to tiles.
 * Not ranked: GAMEOVER (7) at col 16, y=80 (x=96) over the frozen screen, sound 16 `GAMEOVERSND`;
-  wait for button release, then up to 360 vbl or any key/button.
+  wait for button release, then up to 360 vbl or any key/button, then **straight back to the title**
+  (no high-score table; checked in DOSBox). The frozen screen is redrawn at the tile-snapped scroll
+  without windows or sprites (after the finale: bare LEVEL81).
 * Ranked: window `FUN_6165(32,13)` = cols 7..40, rows 5..19; GAMEOVER at col 17, y=48 (x=104);
   sound 16; at (9,10) `         SCORE:` + score; collected-part tiles 0x1c0 (a8fa), 0x1c1 (a902),
   0x1c2 (a8fc), 0x1c3 (a8fe) at cols 20,22,24,26, y=92 (only those held); row 14
   `       CONGRATULATIONS!`, row 15 `     You got <first|second|third|fourth|fifth|sixth|last>
-  place!`, row 18 `Enter your name:` and input at col 25, max 12 chars (`FUN_6667`). Lower entries shift
-  down, the new entry stores score, the 4 part flags, the two unused fields; SCORES.CK1 is rewritten.
+  place!`, row 18 `Enter your name:` and input at col 25, max 12 chars (`FUN_6667`, letters come out
+  as capitals). Lower entries shift down; names move with a string copy, so the tail of a longer
+  name that was in the field survives after the terminator (e.g. `Yorpy\0e`). The new entry's field
+  is zero-padded. The port's SCORES.CK1 is byte-identical to the original's after an entry.
 * Then: fade out, LEVEL90, high-score table, fade in, show for 2400 ticks or until key/button, fade out,
   back to the title.
 
@@ -1786,7 +1790,8 @@ entry's rate byte 8 is not used by this player; *guess*: 8 = "every tick at 8x18
 | 40 | keencicle | 200 | 464b |
 | 41 | keensleft | 255 | 8fbc Keens Left popup; 823f before ENDTEXT |
 Never triggered: 13 KEENPOGOSND, 14 POGOJUMPSND, 17 HISCORESND, 20 GOINDOORSND, 22 USEKEYSND,
-24 SLAMSND, 26 CRYSTALSND, 29 YORPBUMPSND, 42..63 unnamed. (Gameplay events per function are
+24 SLAMSND, 26 CRYSTALSND, 42..63 unnamed. (29 YORPBUMPSND *is* used: Keen's contact 464b plays it
+when a Yorp, Butler or Tank pushes him; see 6.8.) (Gameplay events per function are
 the other agents' area; names above for 1ab0..4a92 are from function roles in BRIEF.)
 
 ---------------------------------------------------------------------------------------------------

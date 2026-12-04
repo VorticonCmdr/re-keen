@@ -108,7 +108,7 @@ pub(crate) enum Screen {
 pub(crate) enum Prompt {
     /// Any key or button closes it.
     Message,
-    /// The cheat message; the status screen follows.
+    /// The cheat message; the status screen follows if Space is held.
     Cheat,
     QuitYesNo,
     QuitDosOrTitle,
@@ -688,7 +688,9 @@ impl Game {
                     self.restore(&p.under);
                     let cheat = p.kind == Prompt::Cheat;
                     self.mode = back(p);
-                    if cheat {
+                    // FUN_1210 goes on to its Space check: with Space still
+                    // held the status screen follows.
+                    if cheat && input & input::STATUS != 0 {
                         self.status_ticks = 0;
                         self.mode = Mode::Status;
                     }
@@ -790,9 +792,7 @@ impl Game {
         }
         let (x1, y1, _, _) = ui::centred(p.w, p.h);
         let (col, row) = c.print(x1 + 1, x1 + 1, y1 + 1, &p.text, false);
-        if p.kind != Prompt::Cheat {
-            c.glyph(col, row, 9 + ((p.vbls / 5) % 4) as u8);
-        }
+        c.glyph(col, row, 9 + ((p.vbls / 5) % 4) as u8);
     }
 }
 
