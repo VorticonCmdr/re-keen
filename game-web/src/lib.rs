@@ -55,6 +55,11 @@ impl WebGame {
         self.game.exit_reached()
     }
 
+    /// Debug: player world x/y and camera x/y, as [px, py, camx, camy].
+    pub fn debug_state(&self) -> Vec<f32> {
+        self.game.debug_state()
+    }
+
     /// Advance one fixed step with the host's input bitfield, then expand the
     /// indexed framebuffer into the RGBA buffer for presentation.
     pub fn tick(&mut self, input: u32) {

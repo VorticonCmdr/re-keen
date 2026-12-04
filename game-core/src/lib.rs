@@ -137,9 +137,7 @@ impl Game {
         let tileinfo = find_tile_info(&exe.image, graphics.tiles.len())
             .ok_or("Could not locate tile info in KEEN1.EXE")?;
 
-        // Keen's collision box from its first walk frame's hitbox.
-        let hitbox = graphics.sprite("KEENWALKR1").map(|s| s.hitbox).unwrap_or([4.0, 1.0, 11.0, 23.0]);
-        let world = World::new(&level, hitbox);
+        let world = World::new(&level, &graphics);
 
         self.graphics = Some(graphics);
         self.level = Some(level);
@@ -229,10 +227,15 @@ impl Game {
             }
         }
 
-        // Composite the player sprite (masked) over the tiles.
+        // Composite enemies, then the player sprite, over the tiles.
         if let Some(world) = world.as_ref() {
-            let name = world.sprite_name();
-            if let Some(sprite) = graphics.sprite(&name) {
+            for actor in world.actors() {
+                if let Some(sprite) = graphics.sprite(&actor.sprite_name()) {
+                    let (sx, sy) = actor.sprite_pos();
+                    blit_sprite(fb, sprite, sx as i32 - cam_x, sy as i32 - cam_y);
+                }
+            }
+            if let Some(sprite) = graphics.sprite(&world.sprite_name()) {
                 let (sx, sy) = world.sprite_pos();
                 blit_sprite(fb, sprite, sx as i32 - cam_x, sy as i32 - cam_y);
             }
@@ -253,6 +256,16 @@ impl Game {
     /// Whether the player has reached the level exit.
     pub fn exit_reached(&self) -> bool {
         self.exit_reached
+    }
+
+    /// Debug: [player_x, player_y, camera_x, camera_y].
+    pub fn debug_state(&self) -> Vec<f32> {
+        let (px, py) = self
+            .world
+            .as_ref()
+            .map(|w| (w.player.x, w.player.y))
+            .unwrap_or((0.0, 0.0));
+        vec![px, py, self.camera_x as f32, self.camera_y as f32]
     }
 
     /// Fill `out` with the next mono audio samples at `sample_rate` Hz. Phase is

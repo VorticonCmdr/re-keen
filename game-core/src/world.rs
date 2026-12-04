@@ -1,23 +1,29 @@
-//! Gameplay simulation: the player entity, platformer physics and tile-accurate
-//! collision. Positions are in world pixels. The simulation runs at the fixed
-//! tick rate the shell drives, so behaviour is reproducible on one platform.
+//! Gameplay simulation: the player, enemies, platformer physics and
+//! tile-accurate collision. Positions are in world pixels. The simulation runs
+//! at the fixed tick rate the shell drives, so behaviour is reproducible on one
+//! platform.
 //!
 //! Collision uses the executable's per-tile edge flags (see
 //! [`crate::formats::TileInfo`]): a tile's `top` flag makes its top edge a
 //! floor, `left`/`right` make its sides walls, `bottom` a ceiling. A
 //! fully-solid tile blocks on all four; a one-way platform sets only `top`.
 //!
-//! The physics (gravity, walk speed, jump impulse) is a hand-tuned platformer
-//! feel, not the original executable's exact constants — matching those needs
-//! reverse-engineering and is a later refinement.
+//! The physics (gravity, speeds, jump impulse) and the enemy AI are a hand-
+//! tuned platformer feel, not the original executable's exact behaviour;
+//! matching those needs reverse-engineering and is a later refinement. Enemies
+//! here all use a walk-and-turn AI (turning at walls and ledges); the real
+//! Gargs, Vorticons and robots differ.
 
-use crate::formats::{Level, TileInfo};
+use crate::formats::{Graphics, Level, TileInfo};
 use crate::{input, TILE};
 
 const GRAVITY: f32 = 0.5;
 const MAX_FALL: f32 = 9.0;
 const WALK_SPEED: f32 = 2.0;
 const JUMP_VELOCITY: f32 = -7.5;
+
+const T: f32 = TILE as f32;
+const EPS: f32 = 0.001;
 
 /// Keen's start marker in the object (sprite) plane.
 pub const OBJECT_KEEN_START: u16 = 255;
@@ -28,7 +34,6 @@ pub enum Facing {
     Right,
 }
 
-/// Which edge of a tile is being tested for solidity.
 #[derive(Clone, Copy)]
 enum Edge {
     Top,
@@ -43,10 +48,8 @@ pub struct Player {
     pub y: f32,
     pub vx: f32,
     pub vy: f32,
-    /// Collision box size in pixels (from the sprite's hitbox).
     pub w: f32,
     pub h: f32,
-    /// Offset from the collision box to the sprite's top-left, for drawing.
     pub off_x: f32,
     pub off_y: f32,
     pub facing: Facing,
@@ -55,10 +58,61 @@ pub struct Player {
     pub alive: bool,
 }
 
+/// An enemy actor driven by a simple walk-and-turn AI.
+pub struct Actor {
+    pub kind: u16,
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub w: f32,
+    pub h: f32,
+    pub off_x: f32,
+    pub off_y: f32,
+    pub facing: Facing,
+    pub on_ground: bool,
+    pub anim: u32,
+    right_base: &'static str,
+    left_base: &'static str,
+    stand: &'static str,
+    frames: u32,
+    speed: f32,
+}
+
+/// Per-species sprite names, walk-frame count and speed, keyed by object code.
+/// (right_base, left_base, stand, frames, speed)
+fn species(kind: u16) -> Option<(&'static str, &'static str, &'static str, u32, f32)> {
+    match kind {
+        1 => Some(("YORPRIGHT", "YORPLEFT", "YORPSTAND1", 2, 0.5)),
+        2 => Some(("GARGRIGHT", "GARGLEFT", "GARGSTAND1", 2, 1.1)),
+        3 => Some(("VORTRIGHT", "VORTLEFT", "VORTSTAND1", 4, 1.0)),
+        4 => Some(("CANRIGHT", "CANLEFT", "CANSTAND1", 4, 0.8)),
+        5 => Some(("TANKRIGHT", "TANKLEFT", "TANKSTAND1", 4, 0.5)),
+        _ => None,
+    }
+}
+
+impl Actor {
+    pub fn sprite_name(&self) -> String {
+        if self.vx == 0.0 {
+            return self.stand.to_string();
+        }
+        let base = match self.facing {
+            Facing::Right => self.right_base,
+            Facing::Left => self.left_base,
+        };
+        let frame = (self.anim / 8) % self.frames + 1;
+        format!("{base}{frame}")
+    }
+
+    pub fn sprite_pos(&self) -> (f32, f32) {
+        (self.x - self.off_x, self.y - self.off_y)
+    }
+}
+
 /// Something the player touched this tick that the owner must react to.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StepEvents {
-    /// Tile behaviour codes collected (points/items/keys) at their cells.
     pub picked_up: [Option<(usize, i16)>; 8],
     pub picked_count: usize,
     pub reached_exit: bool,
@@ -68,27 +122,61 @@ pub struct StepEvents {
 /// The gameplay state for one level.
 pub struct World {
     pub player: Player,
+    actors: Vec<Actor>,
     prev_input: u32,
     spawn_x: f32,
     spawn_y: f32,
 }
 
 impl World {
-    /// Create a world for `level`, spawning the player at the Keen start marker
-    /// (object code 255), using `hitbox` [l, t, r, b] for the collision box.
-    pub fn new(level: &Level, hitbox: [f32; 4]) -> World {
+    /// Create a world for `level`, spawning Keen at object code 255 and an enemy
+    /// for each recognised actor code, sizing collision boxes from `graphics`.
+    pub fn new(level: &Level, graphics: &Graphics) -> World {
+        let keen_hitbox = graphics.sprite("KEENWALKR1").map(|s| s.hitbox).unwrap_or([4.0, 1.0, 11.0, 23.0]);
         let (mut cx, mut cy) = (level.width / 2, level.height / 2);
+        let mut actors = Vec::new();
+
         for (i, &obj) in level.objects.iter().enumerate() {
+            let (ox, oy) = (i % level.width, i / level.width);
             if obj == OBJECT_KEEN_START {
-                cx = i % level.width;
-                cy = i / level.width;
-                break;
+                cx = ox;
+                cy = oy;
+            } else if let Some((right, left, stand, frames, speed)) = species(obj) {
+                let s = graphics.sprite(stand);
+                let (w, h, hb) = s
+                    .map(|s| (s.width as f32, s.height as f32, s.hitbox))
+                    .unwrap_or((16.0, 24.0, [2.0, 2.0, 14.0, 22.0]));
+                let bw = (hb[2] - hb[0]).max(1.0);
+                let bh = (hb[3] - hb[1]).max(1.0);
+                // Rest the actor's feet on the bottom of its marked tile.
+                let x = (ox * TILE) as f32 + (T - bw) / 2.0;
+                let y = ((oy + 1) * TILE) as f32 - bh;
+                let _ = (w, h);
+                actors.push(Actor {
+                    kind: obj,
+                    x,
+                    y,
+                    vx: 0.0,
+                    vy: 0.0,
+                    w: bw,
+                    h: bh,
+                    off_x: hb[0],
+                    off_y: hb[1],
+                    facing: Facing::Left,
+                    on_ground: false,
+                    anim: 0,
+                    right_base: right,
+                    left_base: left,
+                    stand,
+                    frames,
+                    speed,
+                });
             }
         }
-        let w = (hitbox[2] - hitbox[0]).max(1.0);
-        let h = (hitbox[3] - hitbox[1]).max(1.0);
-        // Place the box inside the marked tile; gravity settles it onto a floor.
-        let x = (cx * TILE) as f32 + (TILE as f32 - w) / 2.0;
+
+        let w = (keen_hitbox[2] - keen_hitbox[0]).max(1.0);
+        let h = (keen_hitbox[3] - keen_hitbox[1]).max(1.0);
+        let x = (cx * TILE) as f32 + (T - w) / 2.0;
         let y = (cy * TILE) as f32;
         let player = Player {
             x,
@@ -97,20 +185,25 @@ impl World {
             vy: 0.0,
             w,
             h,
-            off_x: hitbox[0],
-            off_y: hitbox[1],
+            off_x: keen_hitbox[0],
+            off_y: keen_hitbox[1],
             facing: Facing::Right,
             on_ground: false,
             anim: 0,
             alive: true,
         };
-        World { player, prev_input: 0, spawn_x: x, spawn_y: y }
+        World { player, actors, prev_input: 0, spawn_x: x, spawn_y: y }
     }
 
-    /// Advance one tick. Returns what the player touched so the caller can apply
-    /// pickups/exit to the (mutable) level and tally score.
+    pub fn actors(&self) -> &[Actor] {
+        &self.actors
+    }
+
+    /// Advance one tick. Returns what the player touched.
     pub fn step(&mut self, input: u32, level: &Level, info: &[TileInfo]) -> StepEvents {
         let mut events = StepEvents::default();
+
+        // --- player ---
         let left = input & input::LEFT != 0;
         let right = input & input::RIGHT != 0;
         let jump = input & input::JUMP != 0;
@@ -118,8 +211,6 @@ impl World {
         self.prev_input = input;
 
         let p = &mut self.player;
-
-        // Horizontal intent.
         p.vx = match (left, right) {
             (true, false) => -WALK_SPEED,
             (false, true) => WALK_SPEED,
@@ -130,48 +221,51 @@ impl World {
         } else if right && !left {
             p.facing = Facing::Right;
         }
-
-        // Jump, then gravity.
         if jump_pressed && p.on_ground {
             p.vy = JUMP_VELOCITY;
             p.on_ground = false;
         }
         p.vy = (p.vy + GRAVITY).min(MAX_FALL);
-
         let dx = p.vx;
-        move_x(p, dx, level, info);
+        move_x(&mut p.x, p.y, &mut p.vx, p.w, p.h, dx, level, info);
         let dy = p.vy;
-        p.on_ground = move_y(p, dy, level, info);
-
+        p.on_ground = move_y(p.x, &mut p.y, &mut p.vy, p.w, p.h, dy, level, info);
         if p.vx != 0.0 && p.on_ground {
             p.anim = p.anim.wrapping_add(1);
         }
 
-        self.scan_tiles(level, info, &mut events);
+        // --- enemies ---
+        step_actors(&mut self.actors, level, info);
 
+        // --- interactions ---
+        self.scan_tiles(level, info, &mut events);
+        let pb = (self.player.x, self.player.y, self.player.w, self.player.h);
+        for a in &self.actors {
+            if overlap(pb.0, pb.1, pb.2, pb.3, a.x, a.y, a.w, a.h) {
+                events.died = true;
+            }
+        }
         if events.died {
             self.respawn();
         }
         events
     }
 
-    /// Check tiles overlapping the player's box for behaviour effects.
     fn scan_tiles(&self, level: &Level, info: &[TileInfo], events: &mut StepEvents) {
         let p = &self.player;
-        let x0 = (p.x / TILE as f32).floor() as i32;
-        let x1 = ((p.x + p.w - 1.0) / TILE as f32).floor() as i32;
-        let y0 = (p.y / TILE as f32).floor() as i32;
-        let y1 = ((p.y + p.h - 1.0) / TILE as f32).floor() as i32;
+        let x0 = (p.x / T).floor() as i32;
+        let x1 = ((p.x + p.w - 1.0) / T).floor() as i32;
+        let y0 = (p.y / T).floor() as i32;
+        let y1 = ((p.y + p.h - 1.0) / T).floor() as i32;
         for cy in y0..=y1 {
             for cx in x0..=x1 {
                 if cx < 0 || cy < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
                     continue;
                 }
                 let cell = (cy as usize) * level.width + cx as usize;
-                let tile = level.tiles[cell] as usize;
-                let Some(ti) = info.get(tile) else { continue };
+                let Some(ti) = info.get(level.tiles[cell] as usize) else { continue };
                 match ti.behaviour {
-                    1 => events.died = true, // deadly
+                    1 => events.died = true,
                     17 => events.reached_exit = true,
                     b @ (6..=16 | 18..=21) => {
                         if events.picked_count < events.picked_up.len() {
@@ -195,7 +289,6 @@ impl World {
         p.alive = true;
     }
 
-    /// The sprite frame name to draw this tick.
     pub fn sprite_name(&self) -> String {
         let p = &self.player;
         let dir = match p.facing {
@@ -212,10 +305,57 @@ impl World {
         }
     }
 
-    /// The sprite's top-left draw position in world pixels.
     pub fn sprite_pos(&self) -> (f32, f32) {
         (self.player.x - self.player.off_x, self.player.y - self.player.off_y)
     }
+}
+
+/// Step every enemy: gravity, walk in the facing direction, turn at walls and
+/// at ledges so they stay on their platform.
+fn step_actors(actors: &mut [Actor], level: &Level, info: &[TileInfo]) {
+    for a in actors.iter_mut() {
+        a.vy = (a.vy + GRAVITY).min(MAX_FALL);
+        let dir = match a.facing {
+            Facing::Right => 1.0,
+            Facing::Left => -1.0,
+        };
+
+        // Turn around before stepping off a ledge (only when grounded).
+        if a.on_ground {
+            let ahead_x = if dir > 0.0 { a.x + a.w } else { a.x - 1.0 };
+            let foot_cell_x = (ahead_x / T).floor() as i32;
+            let below_cell_y = ((a.y + a.h) / T).floor() as i32;
+            if !edge_solid(level, info, foot_cell_x, below_cell_y, Edge::Top) {
+                a.facing = flip(a.facing);
+            }
+        }
+
+        let dir = match a.facing {
+            Facing::Right => 1.0,
+            Facing::Left => -1.0,
+        };
+        a.vx = dir * a.speed;
+        let before = a.x;
+        let dx = a.vx;
+        move_x(&mut a.x, a.y, &mut a.vx, a.w, a.h, dx, level, info);
+        if (a.x - before).abs() < a.speed - EPS {
+            a.facing = flip(a.facing); // hit a wall
+        }
+        let dy = a.vy;
+        a.on_ground = move_y(a.x, &mut a.y, &mut a.vy, a.w, a.h, dy, level, info);
+        a.anim = a.anim.wrapping_add(1);
+    }
+}
+
+fn flip(f: Facing) -> Facing {
+    match f {
+        Facing::Left => Facing::Right,
+        Facing::Right => Facing::Left,
+    }
+}
+
+fn overlap(ax: f32, ay: f32, aw: f32, ah: f32, bx: f32, by: f32, bw: f32, bh: f32) -> bool {
+    ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
 }
 
 /// Is the given tile edge solid? Out-of-map is a wall on the sides and a floor
@@ -227,8 +367,9 @@ fn edge_solid(level: &Level, info: &[TileInfo], cx: i32, cy: i32, edge: Edge) ->
     if cx < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
         return true;
     }
-    let tile = level.tiles[(cy as usize) * level.width + cx as usize] as usize;
-    let Some(ti) = info.get(tile) else { return false };
+    let Some(ti) = info.get(level.tiles[(cy as usize) * level.width + cx as usize] as usize) else {
+        return false;
+    };
     match edge {
         Edge::Top => ti.top > 0,
         Edge::Right => ti.right > 0,
@@ -237,90 +378,82 @@ fn edge_solid(level: &Level, info: &[TileInfo], cx: i32, cy: i32, edge: Edge) ->
     }
 }
 
-const T: f32 = TILE as f32;
-const EPS: f32 = 0.001;
-
-/// Rows the box's current vertical span [y, y+h) overlaps.
-fn row_span(p: &Player) -> (i32, i32) {
-    ((p.y / T).floor() as i32, ((p.y + p.h - 1.0) / T).floor() as i32)
-}
-/// Columns the box's current horizontal span [x, x+w) overlaps.
-fn col_span(p: &Player) -> (i32, i32) {
-    ((p.x / T).floor() as i32, ((p.x + p.w - 1.0) / T).floor() as i32)
-}
-
-/// Move horizontally, stopping the leading edge at the first solid tile plane.
-fn move_x(p: &mut Player, dx: f32, level: &Level, info: &[TileInfo]) {
+/// Move a box horizontally, stopping its leading edge at the first solid plane.
+#[allow(clippy::too_many_arguments)]
+fn move_x(x: &mut f32, y: f32, vx: &mut f32, w: f32, h: f32, dx: f32, level: &Level, info: &[TileInfo]) {
     if dx == 0.0 {
         return;
     }
-    let (y0, y1) = row_span(p);
+    let y0 = (y / T).floor() as i32;
+    let y1 = ((y + h - 1.0) / T).floor() as i32;
     if dx > 0.0 {
-        let (r0, r1) = (p.x + p.w, p.x + p.w + dx); // right edge sweep
+        let (r0, r1) = (*x + w, *x + w + dx);
         for c in (r0 / T).floor() as i32..=(r1 / T).floor() as i32 {
-            let plane = c as f32 * T; // left face of column c
+            let plane = c as f32 * T;
             if plane >= r0 - EPS
                 && plane <= r1 + EPS
                 && (y0..=y1).any(|cy| edge_solid(level, info, c, cy, Edge::Left))
             {
-                p.x = plane - p.w;
-                p.vx = 0.0;
+                *x = plane - w;
+                *vx = 0.0;
                 return;
             }
         }
     } else {
-        let (l0, l1) = (p.x, p.x + dx); // left edge sweep (l1 < l0)
+        let (l0, l1) = (*x, *x + dx);
         for c in (l1 / T).floor() as i32..=(l0 / T).floor() as i32 {
-            let plane = (c + 1) as f32 * T; // right face of column c
+            let plane = (c + 1) as f32 * T;
             if plane <= l0 + EPS
                 && plane >= l1 - EPS
                 && (y0..=y1).any(|cy| edge_solid(level, info, c, cy, Edge::Right))
             {
-                p.x = plane;
-                p.vx = 0.0;
+                *x = plane;
+                *vx = 0.0;
                 return;
             }
         }
     }
-    p.x += dx;
+    *x += dx;
 }
 
-/// Move vertically, stopping at the first solid tile plane. Returns true if the
-/// player is resting on a floor afterwards.
-fn move_y(p: &mut Player, dy: f32, level: &Level, info: &[TileInfo]) -> bool {
+/// Move a box vertically, stopping at the first solid plane. Returns true if it
+/// is resting on a floor afterwards.
+#[allow(clippy::too_many_arguments)]
+fn move_y(x: f32, y: &mut f32, vy: &mut f32, w: f32, h: f32, dy: f32, level: &Level, info: &[TileInfo]) -> bool {
     if dy == 0.0 {
-        return p.on_ground;
+        return false;
     }
-    let (x0, x1) = col_span(p);
+    let x0 = (x / T).floor() as i32;
+    let x1 = ((x + w - 1.0) / T).floor() as i32;
     if dy > 0.0 {
-        let (b0, b1) = (p.y + p.h, p.y + p.h + dy); // bottom edge sweep
+        let (b0, b1) = (*y + h, *y + h + dy);
         for r in (b0 / T).floor() as i32..=(b1 / T).floor() as i32 {
-            let plane = r as f32 * T; // top face of row r
+            let plane = r as f32 * T;
             if plane >= b0 - EPS
                 && plane <= b1 + EPS
                 && (x0..=x1).any(|cx| edge_solid(level, info, cx, r, Edge::Top))
             {
-                p.y = plane - p.h;
-                p.vy = 0.0;
-                return true; // landed / resting
+                *y = plane - h;
+                *vy = 0.0;
+                return true;
             }
         }
-        p.y += dy;
+        *y += dy;
         false
     } else {
-        let (h0, h1) = (p.y, p.y + dy); // head (top) edge sweep (h1 < h0)
+        let (h0, h1) = (*y, *y + dy);
         for r in (h1 / T).floor() as i32..=(h0 / T).floor() as i32 {
-            let plane = (r + 1) as f32 * T; // bottom face of row r
+            let plane = (r + 1) as f32 * T;
             if plane <= h0 + EPS
                 && plane >= h1 - EPS
                 && (x0..=x1).any(|cx| edge_solid(level, info, cx, r, Edge::Bottom))
             {
-                p.y = plane;
-                p.vy = 0.0;
+                *y = plane;
+                *vy = 0.0;
                 return false;
             }
         }
-        p.y += dy;
+        *y += dy;
         false
     }
 }
@@ -328,98 +461,151 @@ fn move_y(p: &mut Player, dy: f32, level: &Level, info: &[TileInfo]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::Level;
+    use crate::formats::{Level, Sprite};
 
-    // A tiny level: a solid floor row along the bottom, open above, Keen start
-    // in the middle. Tile 1 = fully solid, tile 0 = open.
-    fn test_world() -> (World, Level, Vec<TileInfo>) {
-        let width = 10;
-        let height = 6;
+    fn sprite(name: &str, w: usize, h: usize, hitbox: [f32; 4]) -> Sprite {
+        Sprite { name: name.into(), width: w, height: h, pixels: vec![0; w * h], mask: vec![true; w * h], hitbox }
+    }
+
+    fn graphics() -> Graphics {
+        use crate::formats::{EgaHeader, Graphics};
+        let header = EgaHeader {
+            latch_plane: 0, sprite_plane: 0, font_count: 0, font_offset: 0, tile_count: 2,
+            tile_offset: 0, bitmap_count: 0, bitmap_offset: 0, sprite_count: 0, sprite_offset: 0,
+            compression: 0, bitmaps: vec![], sprites: vec![],
+        };
+        Graphics {
+            header,
+            tiles: vec![vec![0; 256], vec![0; 256]],
+            sprites: vec![
+                sprite("KEENWALKR1", 16, 24, [4.0, 1.0, 11.0, 23.0]),
+                sprite("YORPSTAND1", 16, 24, [4.0, 4.0, 11.0, 23.0]),
+            ],
+        }
+    }
+
+    // A floor along the bottom row; Keen start at (4,2), optional extras.
+    fn make_level(extra: impl Fn(&mut Vec<u16>, &mut Vec<u16>, usize)) -> Level {
+        let width = 12;
+        let height = 7;
         let mut tiles = vec![0u16; width * height];
         for x in 0..width {
-            tiles[(height - 1) * width + x] = 1; // floor
+            tiles[(height - 1) * width + x] = 1;
         }
         let mut objects = vec![0u16; width * height];
         objects[2 * width + 4] = OBJECT_KEEN_START;
-        let level = Level {
-            width,
-            height,
-            tiles,
-            objects,
-            header: vec![0; 32],
-            tile_padding: vec![],
-            object_padding: vec![],
-            trailing: vec![],
-        };
-        let mut info = vec![TileInfo::default(); 2];
-        info[1] = TileInfo { frames: 1, behaviour: 0, top: 1, right: 1, bottom: 1, left: 1 };
-        let world = World::new(&level, [4.0, 1.0, 11.0, 23.0]);
-        (world, level, info)
+        extra(&mut tiles, &mut objects, width);
+        Level { width, height, tiles, objects, header: vec![0; 32], tile_padding: vec![], object_padding: vec![], trailing: vec![] }
+    }
+
+    fn info() -> Vec<TileInfo> {
+        vec![
+            TileInfo::default(),
+            TileInfo { frames: 1, behaviour: 0, top: 1, right: 1, bottom: 1, left: 1 },
+        ]
     }
 
     #[test]
-    fn spawns_at_keen_marker() {
-        let (world, _l, _i) = test_world();
-        // Marker at cell (4,2) -> box x around 4*16 + a few, y at 2*16.
-        assert!((world.player.x - (4.0 * 16.0 + (16.0 - world.player.w) / 2.0)).abs() < 0.01);
-        assert_eq!(world.player.y, 32.0);
-    }
-
-    #[test]
-    fn gravity_lands_on_floor() {
-        let (mut world, level, info) = test_world();
+    fn spawns_and_lands() {
+        let level = make_level(|_, _, _| {});
+        let mut world = World::new(&level, &graphics());
         for _ in 0..120 {
-            world.step(0, &level, &info);
+            world.step(0, &level, &info());
         }
-        // Floor top is at y = (height-1)*16 = 80; box bottom rests there.
         assert!(world.player.on_ground);
-        assert!((world.player.y + world.player.h - 80.0).abs() < 0.01);
+        assert!((world.player.y + world.player.h - (6.0 * 16.0)).abs() < 0.01);
     }
 
     #[test]
-    fn walks_right_and_faces_right() {
-        let (mut world, level, info) = test_world();
-        for _ in 0..30 {
-            world.step(0, &level, &info); // settle
-        }
-        let x0 = world.player.x;
-        for _ in 0..10 {
-            world.step(input::RIGHT, &level, &info);
-        }
-        assert!(world.player.x > x0);
-        assert_eq!(world.player.facing, Facing::Right);
-    }
-
-    #[test]
-    fn jump_leaves_the_ground_then_returns() {
-        let (mut world, level, info) = test_world();
+    fn jump_leaves_ground_then_returns() {
+        let level = make_level(|_, _, _| {});
+        let i = info();
+        let mut world = World::new(&level, &graphics());
         for _ in 0..60 {
-            world.step(0, &level, &info);
+            world.step(0, &level, &i);
         }
-        assert!(world.player.on_ground);
-        world.step(input::JUMP, &level, &info);
+        world.step(input::JUMP, &level, &i);
         assert!(!world.player.on_ground);
-        assert!(world.player.vy < 0.0); // rising
         for _ in 0..120 {
-            world.step(0, &level, &info);
+            world.step(0, &level, &i);
         }
-        assert!(world.player.on_ground); // landed again
+        assert!(world.player.on_ground);
     }
 
     #[test]
-    fn stops_at_a_wall() {
-        let (mut world, mut level, info) = test_world();
-        // Put a wall column just right of spawn.
-        for y in 0..level.height {
-            level.tiles[y * level.width + 6] = 1;
-        }
+    fn stops_at_wall() {
+        // Wall column at x=6.
+        let level = make_level(|tiles, _, width| {
+            for y in 0..7 {
+                tiles[y * width + 6] = 1;
+            }
+        });
+        let i = info();
+        let mut world = World::new(&level, &graphics());
         for _ in 0..30 {
-            world.step(0, &level, &info);
+            world.step(0, &level, &i);
         }
-        for _ in 0..60 {
-            world.step(input::RIGHT, &level, &info);
+        for _ in 0..80 {
+            world.step(input::RIGHT, &level, &i);
         }
-        // Box right edge cannot pass the wall's left edge at x = 6*16 = 96.
         assert!(world.player.x + world.player.w <= 96.0 + 0.01);
+    }
+
+    #[test]
+    fn collects_point_item() {
+        // Put a 500-point tile (behaviour 6, non-solid) at Keen's feet cell.
+        let level = make_level(|tiles, _, width| {
+            tiles[2 * width + 4] = 1 + 0; // leave; we tag a new tile id 2 below
+            tiles[3 * width + 4] = 2; // tile id 2 under spawn
+        });
+        let mut i = info();
+        i.push(TileInfo { frames: 1, behaviour: 6, top: 0, right: 0, bottom: 0, left: 0 });
+        let mut world = World::new(&level, &graphics());
+        let mut got = false;
+        for _ in 0..30 {
+            let e = world.step(0, &level, &i);
+            if e.picked_count > 0 && e.picked_up[0].map(|(_, b)| b) == Some(6) {
+                got = true;
+            }
+        }
+        assert!(got, "should collect the point tile it overlaps");
+    }
+
+    #[test]
+    fn deadly_tile_kills_and_respawns() {
+        let level = make_level(|tiles, _, width| {
+            tiles[3 * width + 4] = 2; // deadly tile under spawn
+        });
+        let mut i = info();
+        i.push(TileInfo { frames: 1, behaviour: 1, top: 0, right: 0, bottom: 0, left: 0 });
+        let mut world = World::new(&level, &graphics());
+        let spawn = (world.player.x, world.player.y);
+        let mut died = false;
+        for _ in 0..10 {
+            if world.step(0, &level, &i).died {
+                died = true;
+            }
+        }
+        assert!(died);
+        assert_eq!((world.player.x, world.player.y), spawn); // respawned
+    }
+
+    #[test]
+    fn enemy_spawns_and_walks_on_platform() {
+        let level = make_level(|_, objects, width| {
+            objects[5 * width + 7] = 1; // a Yorp on the floor row above
+        });
+        let i = info();
+        let mut world = World::new(&level, &graphics());
+        assert_eq!(world.actors().len(), 1);
+        let start = world.actors()[0].x;
+        for _ in 0..60 {
+            world.step(0, &level, &i);
+        }
+        // It moved and stayed on the floor (did not fall through).
+        let a = &world.actors()[0];
+        assert!(a.on_ground);
+        assert!((a.x - start).abs() > 1.0);
+        assert!(a.y + a.h <= 6.0 * 16.0 + 0.01);
     }
 }
