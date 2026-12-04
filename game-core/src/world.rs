@@ -110,6 +110,12 @@ pub struct Actor {
     shoots: bool,
     /// Counts down to the next hop or shot.
     timer: u32,
+    /// Killed: it now lies as a corpse / plays its death animation, harmless.
+    dead: bool,
+    /// Sprite base for the death/corpse frames (e.g. "YORPCORPSE", "VORTDIE").
+    death_base: &'static str,
+    /// Number of death frames; the animation advances to the last and holds.
+    death_n: u8,
 }
 
 /// A raygun shot travelling horizontally.
@@ -144,6 +150,8 @@ struct Profile {
     charges: bool,
     sight_speed: f32,
     shoots: bool,
+    death_base: &'static str,
+    death_n: u8,
 }
 
 fn species(kind: u16) -> Option<Profile> {
@@ -161,22 +169,27 @@ fn species(kind: u16) -> Option<Profile> {
         charges: false,
         sight_speed: 0.0,
         shoots: false,
+        death_base: "",
+        death_n: 0,
     };
     Some(match kind {
         // Yorp: slow, harmless to touch, dies in one shot, makes small hops.
         1 => Profile {
             right: "YORPRIGHT", left: "YORPLEFT", stand: "YORPSTAND1",
-            frames: 2, speed: 0.5, lethal: false, jump_vel: -3.5, ..base
+            frames: 2, speed: 0.5, lethal: false, jump_vel: -3.5,
+            death_base: "YORPCORPSE", death_n: 2, ..base
         },
         // Garg: fast, deadly, charges at Keen when near; dies in one shot.
         2 => Profile {
             right: "GARGRIGHT", left: "GARGLEFT", stand: "GARGSTAND1",
-            frames: 2, speed: 1.1, charges: true, ..base
+            frames: 2, speed: 1.1, charges: true,
+            death_base: "GARGCORPSE", death_n: 2, ..base
         },
         // Vorticon: deadly, jumps high, speeds up on sight, takes four shots.
         3 => Profile {
             right: "VORTRIGHT", left: "VORTLEFT", stand: "VORTSTAND1",
-            frames: 4, speed: 1.0, hp: 4, jump_vel: -8.0, sight_speed: 1.7, ..base
+            frames: 4, speed: 1.0, hp: 4, jump_vel: -8.0, sight_speed: 1.7,
+            death_base: "VORTDIE", death_n: 6, ..base
         },
         // Butler Robot: indestructible, harmless but shoves Keen along its path.
         4 => Profile {
@@ -194,6 +207,12 @@ fn species(kind: u16) -> Option<Profile> {
 
 impl Actor {
     pub fn sprite_name(&self) -> String {
+        if self.dead {
+            // Advance through the death frames once, then hold on the last.
+            let last = self.death_n.saturating_sub(1) as u32;
+            let frame = (self.anim / 6).min(last) + 1;
+            return format!("{}{frame}", self.death_base);
+        }
         if self.vx == 0.0 {
             return self.stand.to_string();
         }
@@ -320,6 +339,9 @@ impl World {
                     // Stagger initial hop/shot timers so a row of actors doesn't
                     // act in lockstep.
                     timer: 40 + (i as u32 * 17) % 50,
+                    dead: false,
+                    death_base: p.death_base,
+                    death_n: p.death_n,
                 });
                 }
             }
@@ -504,7 +526,7 @@ impl World {
         }
         // Advance enemy bolts; a bolt that reaches Keen kills him.
         step_enemy_shots(&mut self.enemy_shots, &self.player, level, info, &mut events);
-        self.actors.retain(|a| a.alive);
+        // Corpses stay on the ground (not removed), so no retain here.
 
         // --- interactions ---
         self.scan_tiles(level, info, &mut events);
@@ -517,7 +539,7 @@ impl World {
         let pb = (self.player.x, self.player.y, self.player.w, self.player.h);
         let mut push: f32 = 0.0;
         for a in &self.actors {
-            if !overlap(pb.0, pb.1, pb.2, pb.3, a.x, a.y, a.w, a.h) {
+            if a.dead || !overlap(pb.0, pb.1, pb.2, pb.3, a.x, a.y, a.w, a.h) {
                 continue;
             }
             if a.lethal {
@@ -744,6 +766,15 @@ fn step_actors(actors: &mut [Actor], level: &Level, info: &[TileInfo], player: (
     for a in actors.iter_mut() {
         a.vy = (a.vy + GRAVITY).min(MAX_FALL);
 
+        // A corpse only falls to the ground and plays out its death frames.
+        if a.dead {
+            let dy = a.vy;
+            a.on_ground = move_y(a.x, &mut a.y, &mut a.vy, a.w, a.h, dy, level, info);
+            a.vx = 0.0;
+            a.anim = a.anim.wrapping_add(1);
+            continue;
+        }
+
         let level_with_keen = (a.y - player.1).abs() < T;
         let sees_keen = level_with_keen && (a.x - player.0).abs() < SIGHT_X;
         // Gargs charge when Keen is near; a Vorticon that spots Keen on its row
@@ -822,15 +853,16 @@ fn step_shots(shots: &mut Vec<Shot>, actors: &mut [Actor], level: &Level, info: 
 
         let mut hit = false;
         for a in actors.iter_mut() {
-            if a.alive && overlap(shot.x, shot.y, shot.w, shot.h, a.x, a.y, a.w, a.h) {
+            if !a.dead && overlap(shot.x, shot.y, shot.w, shot.h, a.x, a.y, a.w, a.h) {
                 hit = true;
                 // Robots are indestructible — the bolt stops but they live on.
                 // Everything else loses a hit point and dies at zero (a Yorp or
-                // Garg in one shot, a Vorticon in four).
+                // Garg in one shot, a Vorticon in four), leaving a corpse.
                 if !a.immortal {
                     a.hp = a.hp.saturating_sub(1);
                     if a.hp == 0 {
-                        a.alive = false;
+                        a.dead = true;
+                        a.anim = 0; // restart for the death animation
                     }
                 }
                 break;
@@ -1138,11 +1170,11 @@ mod tests {
             let mut ev = StepEvents::default();
             step_shots(&mut shots, &mut world.actors, &level, &i, &mut ev);
             if n < 4 {
-                assert!(world.actors()[0].alive, "Vorticon still up after {n} shot(s)");
+                assert!(!world.actors()[0].dead, "Vorticon still up after {n} shot(s)");
             } else {
-                assert!(!world.actors()[0].alive, "the fourth shot kills the Vorticon");
+                assert!(world.actors()[0].dead, "the fourth shot kills the Vorticon");
             }
-            assert!(world.actors()[1].alive, "the Butler Robot is indestructible");
+            assert!(!world.actors()[1].dead, "the Butler Robot is indestructible");
         }
     }
 
@@ -1351,7 +1383,8 @@ mod tests {
             }
         }
         assert!(killed, "the shot should hit the enemy");
-        assert!(world.actors().is_empty(), "the enemy should be removed");
+        assert_eq!(world.actors().len(), 1, "the corpse stays on the ground");
+        assert!(world.actors()[0].dead, "the Yorp is now a corpse");
     }
 
     #[test]
