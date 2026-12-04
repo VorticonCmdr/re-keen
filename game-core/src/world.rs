@@ -267,6 +267,8 @@ pub struct World {
     pogo: bool,
     /// Facing on the overworld map: 0=down, 1=up, 2=left, 3=right.
     map_dir: u8,
+    /// Frames left showing Keen's firing pose after a shot.
+    shoot_display: u32,
     prev_input: u32,
     spawn_x: f32,
     spawn_y: f32,
@@ -383,6 +385,7 @@ impl World {
             has_pogo: false,
             pogo: false,
             map_dir: 0,
+            shoot_display: 0,
             prev_input: 0,
             spawn_x: x,
             spawn_y: y,
@@ -442,6 +445,8 @@ impl World {
             return events;
         }
 
+        self.shoot_display = self.shoot_display.saturating_sub(1);
+
         // --- player ---
         let left = input & input::LEFT != 0;
         let right = input & input::RIGHT != 0;
@@ -498,6 +503,8 @@ impl World {
             let sx = if dir > 0.0 { p.x + p.w } else { p.x - 8.0 };
             self.shots.push(Shot { x: sx, y: p.y + 6.0, vx: dir * SHOT_SPEED, w: 8.0, h: 4.0, life: 110 });
             events.fired = true;
+            self.shoot_display = 8; // hold the firing pose briefly
+
         }
 
         // --- enemies and shots ---
@@ -738,6 +745,10 @@ impl World {
             Facing::Right => 'R',
             Facing::Left => 'L',
         };
+        // Briefly strike the firing pose after a shot (while on the ground).
+        if self.shoot_display > 0 && p.on_ground {
+            return format!("KEENSHOOT{dir}");
+        }
         // On the pogo stick Keen holds a two-frame bouncing pose.
         if self.pogo {
             return format!("KEENPOGO{dir}{}", (p.anim / 6) % 2 + 1);
