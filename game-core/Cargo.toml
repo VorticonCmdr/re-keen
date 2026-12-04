@@ -1,0 +1,7 @@
+[package]
+name = "game-core"
+version = "0.1.0"
+edition = "2021"
+description = "Platform-free Commander Keen 1 core: simulation, software framebuffer, audio samples, decoders."
+
+[dependencies]

@@ -1,0 +1,16 @@
+# Cargo workspace for the Commander Keen 1 game.
+#
+# game-core : platform-free simulation + software framebuffer + audio samples.
+#             No I/O, no window, no clock, no audio device. The host hands it
+#             bytes, an input bitfield and "advance one tick".
+# game-web  : wasm-bindgen wrapper (cdylib) loaded by game.html.
+# game-desktop (later): winit + pixels + cpal shell linking game-core directly.
+[workspace]
+resolver = "2"
+members = ["game-core", "game-web", "game-desktop"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

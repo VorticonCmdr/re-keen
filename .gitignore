@@ -3,3 +3,7 @@
 /dist/
 .DS_Store
 *.log
+
+# Rust / wasm build output
+/target/
+/game-web/pkg/

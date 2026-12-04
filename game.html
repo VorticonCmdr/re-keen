@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Commander Keen 1 — game</title>
+  <link rel="stylesheet" href="./src/game.css">
+</head>
+<body>
+  <h1>Commander Keen 1 <span class="tag">web shell</span></h1>
+  <canvas id="screen" width="320" height="200" aria-label="Game screen"></canvas>
+  <div class="controls">
+    <button id="audio" type="button">Enable sound</button>
+    <span id="status" role="status">Loading core…</span>
+  </div>
+  <p class="hint">
+    The Rust core runs the original game from its own files. Controls as in the
+    original: arrows move, Ctrl (or Z) jumps, Alt (or X) uses the pogo stick,
+    Ctrl+Alt (or C) fires, Space or Enter shows the status screen. F1 shows the
+    help, F2 toggles sound, F5 saves on the world map, Esc quits. Saved games
+    and high scores are kept in this browser. Without the game files it falls
+    back to the test pattern.
+  </p>
+  <script type="module" src="./src/game.js"></script>
+</body>
+</html>
