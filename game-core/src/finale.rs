@@ -401,7 +401,7 @@ impl Game {
                         let Game { graphics, framebuffer, tileinfo, anim_start, .. } = self;
                         if let Some(graphics) = graphics.as_ref() {
                             let tiles = Tiles { graphics, info: tileinfo, anim_start, frame };
-                            tiles.draw_level(&mut framebuffer[..], &level, f.cam.0, f.cam.1);
+                            tiles.draw_level(&mut framebuffer[..], crate::WIDTH, &level, f.cam.0, f.cam.1);
                         }
                     }
                     None => self.framebuffer.fill(0),

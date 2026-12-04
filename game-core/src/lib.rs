@@ -34,6 +34,9 @@ pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 200;
 /// Pixels in one indexed framebuffer.
 pub const FRAME: usize = WIDTH * HEIGHT;
+/// The most extra columns [`Game::render_view`] draws on each side of the
+/// original 320-pixel picture (widescreen).
+pub const MAX_EXTRA: usize = 160;
 
 /// Lives Keen starts with. The game goes on while lives >= 0, so this is the
 /// number of extra tries (KEEN1.EXE new-game setup).
@@ -238,6 +241,16 @@ pub struct Game {
     status_ticks: u32,
     /// Indexed framebuffer; each byte is a 0..=15 index into [`EGA_PALETTE`].
     framebuffer: Box<[u8; FRAME]>,
+    /// The presented picture from [`Game::render_view`], possibly wider.
+    view: Vec<u8>,
+    /// The camera and sprites before the last game frame, for smooth motion,
+    /// and whether they belong to the same scene as the current ones.
+    prev_cam: (i32, i32),
+    prev_draw: Vec<(usize, u16, i32, i32)>,
+    interp_valid: bool,
+    /// Tiles beyond each side of the original screen where creatures wake
+    /// (see [`Game::set_view_margin`]).
+    view_margin: i32,
     /// Fixed-timestep counter; drives the step-1 animation.
     tick: u64,
     /// Last input bitfield.
@@ -307,6 +320,11 @@ impl Game {
             status_ticks: 0,
 
             framebuffer: Box::new([0u8; FRAME]),
+            view: Vec::new(),
+            prev_cam: (0, 0),
+            prev_draw: Vec::new(),
+            interp_valid: false,
+            view_margin: 0,
             tick: 0,
             input: 0,
             audio_phase: 0.0,
@@ -410,12 +428,14 @@ impl Game {
             }
         }
         let mut world = World::new_map(&level, graphics, self.tics, self.map_return);
+        world.view_margin = self.view_margin;
         world.god = self.god;
         self.level = Some(level);
         self.world = Some(world);
         self.on_map = true;
         self.current_level = 0;
         self.sync_camera();
+        self.interp_valid = false;
         Ok(())
     }
 
@@ -433,6 +453,7 @@ impl Game {
             }
         }
         let mut world = World::new_level(&level, graphics, n, keen_prev, self.tics);
+        world.view_margin = self.view_margin;
         world.set_keen_base(self.keen_base);
         world.god = self.god;
         self.level = Some(level);
@@ -441,6 +462,7 @@ impl Game {
         self.current_level = n;
         self.inv.keys = [false; 4];
         self.sync_camera();
+        self.interp_valid = false;
         Ok(())
     }
 
@@ -591,6 +613,9 @@ impl Game {
     }
 
     fn mode_tick(&mut self, input: u32, prev: u32, new_tics: u32, new_vbls: u32, keys: &[Key]) {
+        if !matches!(self.mode, Mode::Playing) || self.game_over {
+            self.interp_valid = false;
+        }
         match self.mode {
             Mode::Boot => self.draw_test_pattern(),
             Mode::Front(_) => {
@@ -734,6 +759,12 @@ impl Game {
 
     /// Run one game frame and apply its events to score, sound and flow.
     fn step_world(&mut self, input: u32) {
+        // Remember this frame's picture so the next one can be blended in.
+        if let Some(w) = self.world.as_ref() {
+            self.prev_draw = w.draw_list_slots();
+            self.prev_cam = (self.camera_x, self.camera_y);
+            self.interp_valid = true;
+        }
         if self.hold_for_sound {
             // Keen fell out of the level: wait for the plummet sound to end.
             if self.active_sound.is_some() {
@@ -819,22 +850,110 @@ impl Game {
     /// Draw the visible tiles, the sprites (Keen last) and the tiles drawn over
     /// sprites (sliding doors, the exit door).
     fn render_level(&mut self) {
+        let sprites = self.world.as_ref().map(|w| w.draw_list_slots()).unwrap_or_default();
+        let mut fb = std::mem::replace(&mut self.framebuffer, Box::new([0u8; FRAME]));
+        self.draw_scene(&mut fb[..], WIDTH, (self.camera_x, self.camera_y), &sprites);
+        self.framebuffer = fb;
+    }
+
+    /// Draw the level seen from `cam` (px) into `buf`, `stride` pixels wide:
+    /// tiles, then `sprites` (Keen last), then the tiles drawn over sprites.
+    fn draw_scene(&self, buf: &mut [u8], stride: usize, cam: (i32, i32), sprites: &[(usize, u16, i32, i32)]) {
+        let (Some(graphics), Some(level)) = (self.graphics.as_ref(), self.level.as_ref()) else { return };
         let clock = self.world.as_ref().map_or(self.tics, |w| w.tic);
-        let Game { graphics, level, world, framebuffer, camera_x, camera_y, tileinfo, anim_start, .. } = self;
-        let (Some(graphics), Some(level)) = (graphics.as_ref(), level.as_ref()) else { return };
-        let fb = &mut framebuffer[..];
-        let (cam_x, cam_y) = (*camera_x, *camera_y);
-        let tiles = Tiles { graphics, info: tileinfo, anim_start, frame: ((clock >> 4) & 3) as usize };
-        tiles.draw_level(fb, level, cam_x, cam_y);
-        let Some(world) = world.as_ref() else { return };
-        for (sprite, x, y) in world.draw_list() {
+        let tiles = Tiles { graphics, info: &self.tileinfo, anim_start: &self.anim_start, frame: ((clock >> 4) & 3) as usize };
+        tiles.draw_level(buf, stride, level, cam.0, cam.1);
+        let Some(world) = self.world.as_ref() else { return };
+        for &(_, sprite, x, y) in sprites {
             if let Some(s) = graphics.sprites.get(sprite as usize) {
-                blit_sprite(fb, s, x - cam_x, y - cam_y);
+                blit_sprite_in(buf, stride, s, x - cam.0, y - cam.1);
             }
         }
         for &(tile, x, y) in world.overlays() {
-            tiles.draw_tile(fb, tile as usize, x - cam_x, y - cam_y);
+            tiles.draw_tile(buf, stride, tile as usize, x - cam.0, y - cam.1);
         }
+    }
+
+    /// Compose the picture to present, `WIDTH + 2 * extra` pixels wide (read
+    /// it with [`Game::view`]); returns that width. The game itself always
+    /// runs on the original 320x200 screen, and this only changes what is
+    /// shown:
+    ///
+    /// - `extra` columns (at most [`MAX_EXTRA`]) on each side show more of
+    ///   the level or map around the original picture (widescreen). Front
+    ///   screens and fades get black sides.
+    /// - `smooth` blends the camera and sprites from the previous game frame
+    ///   to the current one, so motion runs at the display rate instead of
+    ///   the game's 24 frames a second. `sub_tick` (0..1) is how far the
+    ///   host is into the next 60 Hz tick, for displays faster than 60 Hz.
+    pub fn render_view(&mut self, extra: usize, smooth: bool, sub_tick: f32) -> usize {
+        let extra = extra.min(MAX_EXTRA);
+        let width = WIDTH + 2 * extra;
+        let mut view = std::mem::take(&mut self.view);
+        view.clear();
+        view.resize(width * HEIGHT, 0);
+        let over_level = self.fade.is_none()
+            && self.world.is_some()
+            && match &self.mode {
+                Mode::Playing | Mode::Status | Mode::KeensLeft { .. } | Mode::Statue | Mode::Ship { .. } | Mode::Teleport { .. } => true,
+                Mode::Popup(p) => p.over_level(),
+                _ => false,
+            };
+        let playing = matches!(self.mode, Mode::Playing);
+        let blend = over_level && playing && smooth && self.interp_valid;
+        if over_level && (extra > 0 || blend) {
+            let mut cam = (self.camera_x, self.camera_y);
+            let mut sprites = self.world.as_ref().map(|w| w.draw_list_slots()).unwrap_or_default();
+            if blend {
+                // Tics into the current game frame, out of FRAME_TICS.
+                let per_tick = PIT_HZ as f32 / TIC_PERIOD_AT_60HZ as f32;
+                let tics = self.frame_acc as f32
+                    + self.pit_acc as f32 / TIC_PERIOD_AT_60HZ as f32
+                    + sub_tick.clamp(0.0, 1.0) * per_tick;
+                let a = (tics / world::FRAME_TICS as f32).clamp(0.0, 1.0);
+                // Jumps (teleports, a reused object slot) are not blended.
+                let lerp = |p: i32, c: i32, limit: i32| {
+                    if (c - p).abs() > limit { c } else { p + ((c - p) as f32 * a).round() as i32 }
+                };
+                cam = (lerp(self.prev_cam.0, cam.0, 64), lerp(self.prev_cam.1, cam.1, 64));
+                for s in sprites.iter_mut() {
+                    if let Some(p) = self.prev_draw.iter().find(|p| p.0 == s.0) {
+                        s.2 = lerp(p.2, s.2, 32);
+                        s.3 = lerp(p.3, s.3, 32);
+                    }
+                }
+            }
+            self.draw_scene(&mut view, width, (cam.0 - extra as i32, cam.1), &sprites);
+            if !playing {
+                // Windows over the level live only in the original picture.
+                copy_into(&mut view, width, extra, &self.framebuffer[..]);
+            }
+        } else {
+            copy_into(&mut view, width, extra, &self.framebuffer[..]);
+        }
+        self.view = view;
+        width
+    }
+
+    /// Let creatures wake up (and stay awake) `tiles` further beyond each
+    /// side of the original screen, at most `MAX_EXTRA / 16`, so a widescreen
+    /// view shows them moving. This changes the game: 0, the default, is the
+    /// original behaviour, which recorded play and the replays rely on.
+    pub fn set_view_margin(&mut self, tiles: u32) {
+        self.view_margin = tiles.min((MAX_EXTRA / TILE) as u32) as i32;
+        if let Some(w) = self.world.as_mut() {
+            w.view_margin = self.view_margin;
+        }
+    }
+
+    /// Tiles needed to cover `extra` widescreen pixels on each side.
+    pub fn margin_for(extra: usize) -> u32 {
+        extra.min(MAX_EXTRA).div_ceil(TILE) as u32
+    }
+
+    /// The picture composed by the last [`Game::render_view`].
+    pub fn view(&self) -> &[u8] {
+        &self.view
     }
 
     /// Borrow the indexed framebuffer for presentation. The shell maps indices
@@ -1388,12 +1507,12 @@ impl Tiles<'_> {
 
     /// Fill the screen with the level's tiles seen from camera (px); black
     /// outside the level.
-    fn draw_level(&self, fb: &mut [u8], level: &Level, cam_x: i32, cam_y: i32) {
+    fn draw_level(&self, fb: &mut [u8], stride: usize, level: &Level, cam_x: i32, cam_y: i32) {
         let (w, h) = (level.width as i32, level.height as i32);
-        for sy in 0..HEIGHT {
+        for sy in 0..fb.len() / stride {
             let wy = cam_y + sy as i32;
             let cy = wy.div_euclid(TILE as i32);
-            let row = &mut fb[sy * WIDTH..(sy + 1) * WIDTH];
+            let row = &mut fb[sy * stride..(sy + 1) * stride];
             if cy < 0 || cy >= h {
                 row.fill(0);
                 continue;
@@ -1413,13 +1532,14 @@ impl Tiles<'_> {
     }
 
     /// Draw one (animated) tile opaquely at screen position (x, y).
-    fn draw_tile(&self, fb: &mut [u8], tile: usize, x: i32, y: i32) {
+    fn draw_tile(&self, fb: &mut [u8], stride: usize, tile: usize, x: i32, y: i32) {
         let Some(t) = self.graphics.tiles.get(self.animate(tile)) else { return };
+        let height = fb.len() / stride;
         for ty in 0..TILE as i32 {
             for tx in 0..TILE as i32 {
                 let (px, py) = (x + tx, y + ty);
-                if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
-                    fb[py as usize * WIDTH + px as usize] = t[(ty * TILE as i32 + tx) as usize];
+                if px >= 0 && py >= 0 && (px as usize) < stride && (py as usize) < height {
+                    fb[py as usize * stride + px as usize] = t[(ty * TILE as i32 + tx) as usize];
                 }
             }
         }
@@ -1476,23 +1596,36 @@ fn mark_done_levels(map: &mut Level, done: &[bool; 17]) {
     }
 }
 
+/// Copy the 320x200 picture into `view` (`width` wide) at column `x`.
+fn copy_into(view: &mut [u8], width: usize, x: usize, picture: &[u8]) {
+    for (y, row) in picture.chunks(WIDTH).enumerate() {
+        view[y * width + x..y * width + x + WIDTH].copy_from_slice(row);
+    }
+}
+
 /// Composite a masked sprite onto the framebuffer at screen pixel (x, y).
 pub(crate) fn blit_sprite(fb: &mut [u8], sprite: &formats::Sprite, x: i32, y: i32) {
+    blit_sprite_in(fb, WIDTH, sprite, x, y);
+}
+
+/// [`blit_sprite`] into a buffer `stride` pixels wide.
+fn blit_sprite_in(fb: &mut [u8], stride: usize, sprite: &formats::Sprite, x: i32, y: i32) {
+    let height = (fb.len() / stride) as i32;
     for row in 0..sprite.height as i32 {
         let dy = y + row;
-        if dy < 0 || dy >= HEIGHT as i32 {
+        if dy < 0 || dy >= height {
             continue;
         }
         for col in 0..sprite.width as i32 {
             let dx = x + col;
-            if dx < 0 || dx >= WIDTH as i32 {
+            if dx < 0 || dx >= stride as i32 {
                 continue;
             }
             let idx = row as usize * sprite.width + col as usize;
             if sprite.mask.get(idx).copied().unwrap_or(true) {
                 continue; // transparent pixel keeps the background
             }
-            fb[dy as usize * WIDTH + dx as usize] = sprite.pixels[idx];
+            fb[dy as usize * stride + dx as usize] = sprite.pixels[idx];
         }
     }
 }
@@ -1541,6 +1674,72 @@ mod tests {
         assert!(game.on_map());
         assert_eq!(game.levels_done(), 0, "restart clears progress");
         assert_eq!(game.lives(), START_LIVES);
+    }
+
+    #[test]
+    fn render_view_widens_and_blends_without_changing_the_game() {
+        if game_file("KEEN1.EXE").is_none() {
+            eprintln!("skipping: game/ not present");
+            return;
+        }
+        let mut game = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL01.CK1"] {
+            game.load_file(name, &game_file(name).unwrap());
+        }
+        game.begin().expect("begin");
+        game.enter_level(1).expect("enter level 1");
+        game.mode = Mode::Playing;
+        game.tick(0);
+
+        // Plain: the view is the framebuffer.
+        assert_eq!(game.render_view(0, false, 0.0), WIDTH);
+        assert_eq!(game.view(), game.framebuffer());
+
+        // Widescreen: the middle is the original picture, the sides are drawn.
+        let extra = 40;
+        let width = game.render_view(extra, false, 0.0);
+        assert_eq!(width, WIDTH + 2 * extra);
+        let view = game.view().to_vec();
+        for y in 0..HEIGHT {
+            assert_eq!(&view[y * width + extra..y * width + extra + WIDTH], &game.framebuffer()[y * WIDTH..(y + 1) * WIDTH]);
+        }
+        assert_eq!(game.render_view(10_000, false, 0.0), WIDTH + 2 * MAX_EXTRA, "extra is capped");
+
+        // Smooth: Keen is drawn between his last two positions; the game
+        // state is the same whether or not the view blends.
+        let mut plain = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL01.CK1"] {
+            plain.load_file(name, &game_file(name).unwrap());
+        }
+        plain.begin().unwrap();
+        plain.enter_level(1).unwrap();
+        plain.mode = Mode::Playing;
+        plain.tick(0);
+        let mut blended_somewhere = false;
+        for _ in 0..60 {
+            game.tick(input::RIGHT);
+            plain.tick(input::RIGHT);
+            game.render_view(0, true, 0.5);
+            assert_eq!(game.framebuffer(), plain.framebuffer(), "blending never touches the game");
+            if game.view() != game.framebuffer() {
+                blended_somewhere = true;
+            }
+            let keen = game.world.as_ref().unwrap().draw_list_slots().into_iter().find(|s| s.0 == 0).unwrap();
+            if let Some(prev) = game.prev_draw.iter().find(|s| s.0 == 0) {
+                if game.interp_valid {
+                    let lo = prev.2.min(keen.2);
+                    let hi = prev.2.max(keen.2);
+                    assert!(hi - lo <= 32, "Keen moves a few pixels a frame");
+                }
+            }
+        }
+        assert!(blended_somewhere, "walking right shows in-between pictures");
+
+        // Front screens keep black sides.
+        game.mode = Mode::Boot;
+        game.tick(0);
+        let width = game.render_view(extra, true, 0.0);
+        assert!(game.view().chunks(width).all(|row| row[..extra].iter().all(|&c| c == 0)));
     }
 
     #[test]

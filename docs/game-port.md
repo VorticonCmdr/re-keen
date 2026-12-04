@@ -29,6 +29,38 @@ Ctrl+Alt fires, Space shows the status screen (Enter as well), F1 help, F2 sound
 F5 save (on the map), Esc quits. On the web page Z, X and C stand in for Ctrl,
 Alt and fire. The original's cheats work too (G+O+D, C+T+Space).
 
+### The web page
+
+- **Game files.** In development the page reads `game/` through the dev server.
+  Otherwise it asks for the files once (choose the folder, pick the files, or drop
+  them or a .zip) and keeps them in the browser's IndexedDB. Nothing is uploaded.
+  If files are missing or belong to another episode, it says which.
+- **Display** (Settings): whole-pixel or fitted scaling, 4:3 or square pixels, full
+  screen (button or double-click). Widescreen (16:10, 16:9 or the window's shape)
+  draws more of the level at the sides; smooth motion draws in-between positions
+  of the camera and sprites at the display rate. Both only change the picture
+  (`Game::render_view`): the game still runs on the original 320x200 screen at
+  24 frames a second. With widescreen, enemies in the wider view move too
+  (`Game::set_view_margin`): they wake and stay awake that many tiles further
+  out, so they start a little earlier than in the original. A setting turns
+  this off; the core's default, used by the tests and the playthrough, is the
+  original behaviour.
+- **Controls.** Every action can be rebound, and fire has its own key (C by
+  default). Gamepads use the standard layout: A jumps, B pogo, X fires, Y status,
+  Start is Esc and Back is F1. Touch screens get an on-screen pad and buttons,
+  plus a Keys button that opens the device keyboard for prompts and name entry.
+  The game pauses when the window loses focus (this can be turned off). The
+  desktop shell pauses too.
+- **Sound** starts with the first key press or tap, with a volume setting.
+- **Saves.** The Saves panel shows the nine slots with a picture of the map, levels
+  done, ship parts, score and lives. Slots can be loaded, exported and imported as
+  original `SAVEDn.CK1` files, or exported together as a .zip.
+- **Level packs.** A .zip (or loose `LEVELnn.CK1` files, `LEVEL80.CK1` for the map)
+  replaces the game's levels until it is removed. The level editor's *Export pack*
+  makes one.
+- **Play-testing.** The editor's *Play-test* button (Ctrl/⌘ Enter) opens the level
+  in a game tab, which restarts it after each death or exit.
+
 ## Checks
 
 - `cargo test -p game-core`: unit tests, plus checks against the original files

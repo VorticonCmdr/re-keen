@@ -541,6 +541,9 @@ pub struct World {
     fall_pending: bool,
     /// God mode (the G+O+D cheat): no deaths, no collision on the map.
     pub god: bool,
+    /// Extra tiles on each side of the screen in which creatures wake up and
+    /// stay awake, for a widescreen view. 0 is the original (KEEN1.EXE).
+    pub view_margin: i32,
 }
 
 impl World {
@@ -565,6 +568,7 @@ impl World {
             overlays: Vec::new(),
             fall_pending: false,
             god: false,
+            view_margin: 0,
         }
     }
 
@@ -721,7 +725,20 @@ impl World {
     /// Sprites to draw, in the original's order (the last object first, Keen
     /// on top): (sprite number, x px, y px) in level pixels.
     pub fn draw_list(&self) -> Vec<(u16, i32, i32)> {
-        self.objs.iter().rev().filter(|o| o.active && o.awake).map(|o| (o.sprite, o.x >> 8, o.y >> 8)).collect()
+        self.draw_list_slots().into_iter().map(|(_, s, x, y)| (s, x, y)).collect()
+    }
+
+    /// [`World::draw_list`] with each sprite's object slot, so a renderer can
+    /// match objects between two frames (smooth motion).
+    pub fn draw_list_slots(&self) -> Vec<(usize, u16, i32, i32)> {
+        let n = self.objs.len();
+        self.objs
+            .iter()
+            .rev()
+            .enumerate()
+            .filter(|(_, o)| o.active && o.awake)
+            .map(|(i, o)| (n - 1 - i, o.sprite, o.x >> 8, o.y >> 8))
+            .collect()
     }
 
     /// Tiles drawn over the sprites this frame (sliding doors, the exit door).
@@ -805,7 +822,8 @@ impl World {
             let o = &self.objs[i];
             let (tx, ty) = (o.x >> 12, o.y >> 12);
             if !o.awake {
-                if tx > sx - 2 && tx < sx + 0x17 && ty > sy - 2 && ty < sy + 0xc {
+                let m = self.view_margin;
+                if tx > sx - 2 - m && tx < sx + 0x17 + m && ty > sy - 2 && ty < sy + 0xc {
                     self.objs[i].awake = true;
                 } else {
                     i += 1;
@@ -841,7 +859,7 @@ impl World {
     /// creatures fall asleep and shots, corpses and debris are deleted.
     /// Returns true if the object should skip this frame.
     fn cull(&mut self, i: usize, sx: i32, sy: i32) -> bool {
-        let (w, h) = (self.width, self.height);
+        let (w, h, m) = (self.width, self.height, self.view_margin);
         let o = &mut self.objs[i];
         if o.x > (w - 2) << 12 || o.x < 0 || o.y > h << 12 {
             o.active = false;
@@ -851,7 +869,7 @@ impl World {
             o.y = 0;
         }
         let (tx, ty) = (o.x >> 12, o.y >> 12);
-        if tx < sx - 8 || tx > sx + 0x1c || ty < sy - 8 || ty > sy + 0x12 {
+        if tx < sx - 8 - m || tx > sx + 0x1c + m || ty < sy - 8 || ty > sy + 0x12 {
             if o.kind < 9 {
                 o.awake = false;
             } else {
@@ -2050,6 +2068,22 @@ mod tests {
         gravity(&mut o, 6);
         assert_eq!(o.vy, 18);
         assert_eq!(o.dy, 3 + 6 + 9 + 12 + 15);
+    }
+
+    #[test]
+    fn a_wider_view_margin_wakes_creatures_further_out() {
+        // A Yorp at column 33. Creatures start awake; the original puts them
+        // to sleep beyond column sx + 0x1c (30, with the camera clamped to
+        // column 2), so it sleeps. Five more tiles keep it awake.
+        let level = || make_level(|_, objects, width| objects[10 * width + 33] = 1); // object 1 is a Yorp
+        let yorp_awake = |s: &Sim| s.world.objs.iter().find(|o| o.active && o.kind == kind::YORP).map(|o| o.awake);
+        let mut original = Sim::new(level(), info(&[]));
+        original.run(0, 10);
+        assert_eq!(yorp_awake(&original), Some(false));
+        let mut wide = Sim::new(level(), info(&[]));
+        wide.world.view_margin = 5;
+        wide.run(0, 10);
+        assert_eq!(yorp_awake(&wide), Some(true));
     }
 
     #[test]

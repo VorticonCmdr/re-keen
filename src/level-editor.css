@@ -114,6 +114,11 @@
 .validation { display: grid; gap: 6px; font-size: 12px; line-height: 1.5; }
 .validation .ok { color: var(--good); }
 .validation .warning { color: var(--warn); }
+.validation .error { color: var(--bad); }
+.validation p { margin: 0; }
+.validation p[role=button] { cursor: pointer; border-radius: 4px; }
+.validation p[role=button]:hover, .validation p[role=button]:focus-visible { background: var(--surface-2); outline: none; }
+.validation small { color: var(--muted); }
 .safety-note { display: flex; gap: 8px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 
 dialog:not(#detail) { width: min(480px, 92vw); padding: 20px; overflow: auto; }

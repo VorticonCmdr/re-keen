@@ -2,17 +2,18 @@
 //!
 //! The browser (`src/game.js`) drives the loop with `requestAnimationFrame`,
 //! blits the framebuffer with `putImageData`, and pulls audio for an
-//! `AudioWorklet`. This wrapper converts the core's indexed framebuffer to RGBA
-//! once per tick into a buffer that lives in wasm linear memory, so JS can view
-//! it zero-copy via `frame_ptr`/`frame_len`.
+//! `AudioWorklet`. `present` composes the picture (widescreen, smooth motion)
+//! and converts it to RGBA in a buffer that lives in wasm linear memory, so JS
+//! can view it zero-copy via `frame_ptr`/`frame_len`.
 
-use game_core::{Game, Key, EGA_PALETTE, HEIGHT, WIDTH};
+use game_core::{Game, Key, EGA_PALETTE, HEIGHT, MAX_EXTRA, WIDTH};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 pub struct WebGame {
     game: Game,
-    /// RGBA output, `WIDTH * HEIGHT * 4` bytes, refreshed each `tick`.
+    /// RGBA output, refreshed by `present`. Sized for the widest picture up
+    /// front, so its address never changes.
     rgba: Vec<u8>,
     /// Files the game wrote, waiting for the page to store them.
     writes: Vec<(String, Vec<u8>)>,
@@ -24,7 +25,7 @@ impl WebGame {
     pub fn new() -> WebGame {
         WebGame {
             game: Game::new(),
-            rgba: vec![0u8; WIDTH * HEIGHT * 4],
+            rgba: vec![0u8; (WIDTH + 2 * MAX_EXTRA) * HEIGHT * 4],
             writes: Vec::new(),
         }
     }
@@ -201,11 +202,19 @@ impl WebGame {
         self.game.debug_state()
     }
 
-    /// Advance one fixed step with the host's input bitfield, then expand the
-    /// indexed framebuffer into the RGBA buffer for presentation.
+    /// Advance one fixed step with the host's input bitfield.
     pub fn tick(&mut self, input: u32) {
         self.game.tick(input);
-        for (pixel, &index) in self.game.framebuffer().iter().enumerate() {
+    }
+
+    /// Compose the picture to show and expand it to RGBA at `frame_ptr`.
+    /// `extra` columns per side widen the view (capped at `max_extra`),
+    /// `smooth` blends motion between game frames, and `sub_tick` (0..1) is
+    /// how far the page is into the next tick. Returns the picture's width;
+    /// it is always `height` rows tall.
+    pub fn present(&mut self, extra: usize, smooth: bool, sub_tick: f32) -> usize {
+        let width = self.game.render_view(extra, smooth, sub_tick);
+        for (pixel, &index) in self.game.view().iter().enumerate() {
             let [r, g, b] = EGA_PALETTE[(index & 0x0f) as usize];
             let o = pixel * 4;
             self.rgba[o] = r;
@@ -213,6 +222,23 @@ impl WebGame {
             self.rgba[o + 2] = b;
             self.rgba[o + 3] = 255;
         }
+        width
+    }
+
+    /// The most extra columns `present` adds on each side.
+    pub fn max_extra(&self) -> usize {
+        MAX_EXTRA
+    }
+
+    /// Wake creatures in the widescreen sides too: `extra` is the number of
+    /// columns `present` adds per side (0 restores the original behaviour).
+    pub fn set_wake_extra(&mut self, extra: usize) {
+        self.game.set_view_margin(Game::margin_for(extra));
+    }
+
+    /// Start level `n` (1..=16) straight away, from the map (play-testing).
+    pub fn warp(&mut self, n: u8) -> Result<(), String> {
+        self.game.warp(n)
     }
 
     /// Pointer to the RGBA buffer inside wasm memory. JS wraps it in a

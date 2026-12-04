@@ -2,25 +2,147 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111111">
   <title>Commander Keen 1 — game</title>
   <link rel="stylesheet" href="./src/game.css">
 </head>
 <body>
-  <h1>Commander Keen 1 <span class="tag">web shell</span></h1>
-  <canvas id="screen" width="320" height="200" aria-label="Game screen"></canvas>
-  <div class="controls">
-    <button id="audio" type="button">Enable sound</button>
-    <span id="status" role="status">Loading core…</span>
-  </div>
-  <p class="hint">
-    The Rust core runs the original game from its own files. Controls as in the
-    original: arrows move, Ctrl (or Z) jumps, Alt (or X) uses the pogo stick,
-    Ctrl+Alt (or C) fires, Space or Enter shows the status screen. F1 shows the
-    help, F2 toggles sound, F5 saves on the world map, Esc quits. Saved games
-    and high scores are kept in this browser. Without the game files it falls
-    back to the test pattern.
-  </p>
+  <header class="bar">
+    <h1>Commander Keen 1 <span class="tag">web shell</span></h1>
+    <span id="playtest-banner" class="playtest" hidden></span>
+    <nav class="actions">
+      <button id="restart-level" type="button" hidden title="Start the play-tested level again">Restart level</button>
+      <button id="open-saves" type="button" disabled title="Saved games">Saves</button>
+      <button id="open-pack" type="button" disabled title="Play custom levels">Level pack</button>
+      <button id="open-settings" type="button" title="Display, sound and controls">Settings</button>
+      <button id="fullscreen" type="button" title="Full screen (or double-click the picture)">Full screen</button>
+    </nav>
+  </header>
+
+  <main id="stage">
+    <div id="frame">
+      <canvas id="screen" width="320" height="200" aria-label="Game screen"></canvas>
+      <div id="overlay" role="dialog" aria-live="polite">
+        <div id="loading" class="panel" hidden>
+          <p id="loading-text">Loading…</p>
+          <progress id="loading-bar" max="1" value="0"></progress>
+        </div>
+        <div id="picker" class="panel" hidden>
+          <h2>Choose your Commander Keen 1 files</h2>
+          <p>
+            This page runs the original game from your own copy of
+            <em>Marooned on Mars</em> (KEEN1.EXE, the .CK1 files). Choose the
+            folder, select the files, or drop them (or a .zip) here.
+            They stay in this browser and are never uploaded.
+          </p>
+          <div class="row">
+            <button id="pick-folder" type="button" class="primary">Choose folder</button>
+            <button id="pick-files" type="button">Choose files</button>
+          </div>
+          <p id="picker-error" class="error" hidden></p>
+        </div>
+        <div id="paused" class="panel" hidden>
+          <h2>Paused</h2>
+          <p>Click or press a key to continue.</p>
+        </div>
+        <div id="drop-hint" class="panel" hidden>
+          <h2>Drop to load</h2>
+          <p>Game files, a level pack (.zip or LEVELnn.CK1) or saved games (SAVEDn.CK1).</p>
+        </div>
+      </div>
+    </div>
+
+    <div id="touch" hidden>
+      <div class="pad" data-pad aria-label="Direction pad">
+        <span data-dir="up"></span><span data-dir="left"></span><span data-dir="right"></span><span data-dir="down"></span>
+      </div>
+      <div class="sys">
+        <button type="button" data-key="Escape" aria-label="Menu">Esc</button>
+        <button type="button" data-key="F1" aria-label="Help">F1</button>
+        <button type="button" data-keyboard aria-label="Keyboard">Keys</button>
+        <button type="button" data-bit="status" aria-label="Status screen">Status</button>
+      </div>
+      <div class="buttons">
+        <button type="button" data-bit="fire" class="fire" aria-label="Fire">Fire</button>
+        <button type="button" data-bit="pogo" class="pogo" aria-label="Pogo stick">Pogo</button>
+        <button type="button" data-bit="jump" class="jump" aria-label="Jump">Jump</button>
+      </div>
+      <input id="touch-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Type">
+    </div>
+  </main>
+
+  <p id="status" role="status">Loading core…</p>
+
+  <dialog id="settings">
+    <form method="dialog">
+      <header><h2>Settings</h2><button value="close" class="ghost" aria-label="Close">✕</button></header>
+      <section>
+        <h3>Display</h3>
+        <label>Scaling
+          <select name="scaling"><option value="integer">Whole pixels (sharpest)</option><option value="fit">Fill the space</option></select>
+        </label>
+        <label>Aspect ratio
+          <select name="aspect"><option value="4:3">4:3, as on a 1990 monitor</option><option value="square">Square pixels</option></select>
+        </label>
+        <label>Widescreen
+          <select name="widescreen"><option value="off">Off (original view)</option><option value="16:10">16:10</option><option value="16:9">16:9</option><option value="fill">Fill the window</option></select>
+        </label>
+        <p class="note">Widescreen shows more of the level at the sides.</p>
+        <label class="check"><input type="checkbox" name="wideWake"> Enemies at the sides move too</label>
+        <p class="note">In the original, enemies only start moving near the 320-pixel view. With this on they also move in the wider view, so they wake a little earlier than in the original. Off keeps the original behaviour, with enemies at the sides waiting until they come into the original view.</p>
+        <label class="check"><input type="checkbox" name="smooth"> Smooth motion</label>
+        <p class="note">The game updates 24 times a second. Smooth motion draws in-between positions for the scrolling and sprites; the game itself is unchanged.</p>
+      </section>
+      <section>
+        <h3>Sound</h3>
+        <label class="check"><input type="checkbox" name="sound"> Sound on</label>
+        <label>Volume <input type="range" name="volume" min="0" max="1" step="0.05"></label>
+        <p class="note">Sound starts with your first key press or tap.</p>
+      </section>
+      <section>
+        <h3>Controls</h3>
+        <label class="check"><input type="checkbox" name="pauseOnBlur"> Pause when the window loses focus</label>
+        <label>Touch controls
+          <select name="touch"><option value="auto">On touch screens</option><option value="on">Always</option><option value="off">Never</option></select>
+        </label>
+        <table id="bindings" class="bindings"></table>
+        <div class="row"><button type="button" id="reset-bindings">Reset keys</button></div>
+        <h4>Gamepad <span id="pad-name" class="note"></span></h4>
+        <table id="pad-help" class="bindings"></table>
+      </section>
+    </form>
+  </dialog>
+
+  <dialog id="saves">
+    <form method="dialog">
+      <header><h2>Saved games</h2><button value="close" class="ghost" aria-label="Close">✕</button></header>
+      <p class="note">The game's own slots (F5 on the map saves, “Restore a game” loads). The files are in the original SAVEDn.CK1 format, so they also work in DOS.</p>
+      <ol id="slots" class="slots"></ol>
+      <div class="row">
+        <button type="button" id="import-saves">Import saves…</button>
+        <button type="button" id="export-saves">Export all (.zip)</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="pack">
+    <form method="dialog">
+      <header><h2>Level pack</h2><button value="close" class="ghost" aria-label="Close">✕</button></header>
+      <p class="note">A level pack replaces the game's levels with custom ones: a .zip of LEVELnn.CK1 files (the editor's “Export pack”), or the files themselves. LEVEL80.CK1 is the world map.</p>
+      <p id="pack-state"></p>
+      <div class="row">
+        <button type="button" id="load-pack" class="primary">Load pack…</button>
+        <button type="button" id="remove-pack">Remove pack</button>
+      </div>
+    </form>
+  </dialog>
+
+  <input id="folder-input" type="file" webkitdirectory multiple hidden>
+  <input id="files-input" type="file" multiple accept=".ck1,.exe,.zip" hidden>
+  <input id="pack-input" type="file" multiple accept=".zip,.ck1" hidden>
+  <input id="saves-input" type="file" multiple accept=".ck1,.zip" hidden>
+
   <script type="module" src="./src/game.js"></script>
 </body>
 </html>
