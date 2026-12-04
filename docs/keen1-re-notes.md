@@ -1877,3 +1877,14 @@ even without the pogo, and firing from the ground needs both buttons fresh. A po
 (356 frames, replayed with the double read) found a fifth: dismounting on the ground (40dd) leaves vx
 at 0, it does not restore the saved pogo speed.
 
+Every level has now been recorded this way (a random 300-frame stream per level with walking, jumps,
+pogo and firing) and all 16 replay exactly up to the level's end. They found three more differences:
+mounting the pogo in mid-air (3d1c) does not require button 1 to be up; the shooting pose (3e97) ends at
+`7fd6 > 0x1e` (30), not 35; and Keen's jump/pogo base sprite (object field +0x26, `7fd2`) is never reset.
+The level setup (`FUN_4bfb`) writes only kind, awake, think, contact, vx, vy and sprite of object 0, and
+the program clears the object table only once at start-up, so a level starts with the base left from
+the last jump or pogo in an earlier level (0 if there was none). It matters for the first ground-pogo
+frames, whose sprite (base + 1) sets the collision box: a pogo base has a box top 1 px higher than a walk
+or jump base, which decides whether the first bounce hits a ceiling (seen on level 14).
+To replay, the port needs the original's ammo, pogo and that base at level entry.
+

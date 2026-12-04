@@ -208,6 +208,8 @@ pub struct Game {
     intro_done: bool,
     /// The current screen is running under a fade-in.
     fading_in: bool,
+    /// Keen's jump/pogo base sprite, kept across levels (see `World::keen_base`).
+    keen_base: i32,
     /// LEVEL80/LEVEL81 and FINALE.CK1 for the ending, decoded once.
     finale_levels: Vec<(String, Level)>,
     finale_picture: Option<Vec<u8>>,
@@ -285,6 +287,7 @@ impl Game {
             god: false,
             intro_done: false,
             fading_in: false,
+            keen_base: 0,
             finale_levels: Vec::new(),
             finale_picture: None,
             vbl_acc: 0,
@@ -401,6 +404,11 @@ impl Game {
         mark_done_levels(&mut level, &self.levels_done);
         let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
         // Keen stays where he entered the last level from, and so does the camera.
+        if !self.on_map {
+            if let Some(w) = self.world.as_ref() {
+                self.keen_base = w.keen_base();
+            }
+        }
         let mut world = World::new_map(&level, graphics, self.tics, self.map_return);
         world.god = self.god;
         self.level = Some(level);
@@ -425,6 +433,7 @@ impl Game {
             }
         }
         let mut world = World::new_level(&level, graphics, n, keen_prev, self.tics);
+        world.set_keen_base(self.keen_base);
         world.god = self.god;
         self.level = Some(level);
         self.world = Some(world);

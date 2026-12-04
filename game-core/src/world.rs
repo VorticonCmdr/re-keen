@@ -669,6 +669,17 @@ impl World {
         i
     }
 
+    /// Keen's jump/pogo base sprite. The original keeps it in Keen's object
+    /// entry, which nothing resets between levels (only jumps and the pogo
+    /// write it), so a level starts with the base left from earlier ones.
+    pub fn keen_base(&self) -> i32 {
+        self.objs[0].base
+    }
+
+    pub fn set_keen_base(&mut self, base: i32) {
+        self.objs[0].base = base;
+    }
+
     fn hitbox(&self, sprite: u16) -> [i32; 4] {
         self.hitboxes.get(sprite as usize).copied().unwrap_or([0; 4])
     }
@@ -1599,7 +1610,8 @@ impl World {
         if hit & HIT_CEILING != 0 {
             f.ev.sounds.push("BUMPHEADSND");
         }
-        if f.now.b2 && !f.prev.b2 && !f.now.b1 && f.inv.pogo {
+        // Mount the pogo in mid-air (keeping vy), even with Ctrl held.
+        if f.now.b2 && !f.prev.b2 && f.inv.pogo {
             o.think = Think::KeenPogoAir;
         }
         if Self::fire_pressed(f) {
@@ -1682,7 +1694,7 @@ impl World {
             }
             o.aux = 1;
         }
-        if o.timer > 35 && !f.now.b1 && !f.now.b2 {
+        if o.timer > 30 && !f.now.b1 && !f.now.b2 {
             o.think = Think::KeenWalk;
         }
         Self::friction(o, 1, tics);
