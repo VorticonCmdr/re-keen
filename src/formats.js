@@ -209,6 +209,9 @@ export function soundSamples(sound, sampleRate = 44100) {
 }
 
 const CP437_HIGH = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ';
+const CP437_LOW = ' ☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼';
+// Glyph shown by the PC character generator for a code, including the symbols below 32.
+export function cp437(code) { return code >= 128 ? CP437_HIGH[code - 128] : code < 32 ? CP437_LOW[code] : code === 127 ? '⌂' : String.fromCharCode(code); }
 export function decodeText(bytes) {
   let result = '';
   for (const b of bytes) {
