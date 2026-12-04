@@ -70,9 +70,24 @@ impl WebGame {
         self.game.on_title()
     }
 
-    /// Whether the difficulty menu is showing.
+    /// Whether the main menu (New Game / Story / Help) is showing.
     pub fn on_menu(&self) -> bool {
         self.game.on_menu()
+    }
+
+    /// Whether the difficulty select is showing.
+    pub fn on_difficulty(&self) -> bool {
+        self.game.on_difficulty()
+    }
+
+    /// Whether the story screen is showing.
+    pub fn on_story(&self) -> bool {
+        self.game.on_story()
+    }
+
+    /// Whether the help screen is showing.
+    pub fn on_help(&self) -> bool {
+        self.game.on_help()
     }
 
     /// The highlighted/chosen difficulty ("EASY"/"NORMAL"/"HARD").

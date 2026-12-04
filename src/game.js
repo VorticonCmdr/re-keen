@@ -113,7 +113,13 @@ async function main() {
       if (game.on_title()) {
         status.textContent = 'Press Space to continue.';
       } else if (game.on_menu()) {
+        status.textContent = 'Main menu — ↑/↓ choose, Space selects (New Game · Story · Help).';
+      } else if (game.on_difficulty()) {
         status.textContent = `Select difficulty: ${game.difficulty()} — ↑/↓ choose, Space starts.`;
+      } else if (game.on_story()) {
+        status.textContent = 'Story — press Space to return to the menu.';
+      } else if (game.on_help()) {
+        status.textContent = 'Help — press Space to return to the menu.';
       } else if (game.won()) {
         status.textContent = `You got all 4 ship parts and won! Score ${game.score()} — press Enter to play again.`;
       } else if (game.game_over()) {

@@ -58,10 +58,35 @@ enum Mode {
     Boot,
     /// The title screen; waits for the start button.
     Title,
-    /// The difficulty menu; Up/Down choose, Space/Jump confirms.
+    /// The main menu (New Game / Story / Help); Up/Down choose, Space selects.
     Menu,
+    /// The difficulty select; Up/Down choose, Space/Jump confirms.
+    Difficulty,
+    /// The story screen; any key returns to the menu.
+    Story,
+    /// The help/controls screen; any key returns to the menu.
+    Help,
     /// A level is loaded; renders the scrolling tile map.
     Playing,
+}
+
+/// The rows of the main menu, in display order.
+#[derive(Clone, Copy)]
+enum MenuItem {
+    NewGame,
+    Story,
+    Help,
+}
+
+impl MenuItem {
+    const ALL: [MenuItem; 3] = [MenuItem::NewGame, MenuItem::Story, MenuItem::Help];
+    fn label(self) -> &'static str {
+        match self {
+            MenuItem::NewGame => "NEW GAME",
+            MenuItem::Story => "STORY",
+            MenuItem::Help => "HELP",
+        }
+    }
 }
 
 /// The three skill levels offered on the menu, after the original. The level
@@ -139,8 +164,10 @@ pub struct Game {
     mode: Mode,
     /// Chosen skill level (set from the menu).
     difficulty: Difficulty,
-    /// Highlighted row on the difficulty menu (0..=2).
+    /// Highlighted row on the main menu (0..=2).
     menu_index: usize,
+    /// Highlighted row on the difficulty select (0..=2).
+    diff_index: usize,
     /// Indexed framebuffer; each byte is a 0..=15 index into [`EGA_PALETTE`].
     framebuffer: Box<[u8; FRAME]>,
     /// Fixed-timestep counter; drives the step-1 animation.
@@ -187,7 +214,8 @@ impl Game {
             camera_y: 0,
             mode: Mode::Boot,
             difficulty: Difficulty::Normal,
-            menu_index: 1, // default highlight on NORMAL
+            menu_index: 0, // default highlight on NEW GAME
+            diff_index: 1, // default highlight on NORMAL
 
             framebuffer: Box::new([0u8; FRAME]),
             tick: 0,
@@ -327,24 +355,57 @@ impl Game {
             Mode::Boot => self.draw_test_pattern(),
             Mode::Title => {
                 self.draw_title();
-                // Space/Jump advances to the difficulty menu.
+                // Space/Jump advances to the main menu.
                 if (input & input::JUMP != 0) && (prev & input::JUMP == 0) {
                     self.mode = Mode::Menu;
                 }
             }
             Mode::Menu => {
                 let rising = |bit: u32| (input & bit != 0) && (prev & bit == 0);
+                let n = MenuItem::ALL.len();
                 if rising(input::UP) {
-                    self.menu_index = (self.menu_index + Difficulty::ALL.len() - 1) % Difficulty::ALL.len();
+                    self.menu_index = (self.menu_index + n - 1) % n;
                 }
                 if rising(input::DOWN) {
-                    self.menu_index = (self.menu_index + 1) % Difficulty::ALL.len();
+                    self.menu_index = (self.menu_index + 1) % n;
                 }
                 if rising(input::JUMP) || rising(input::FIRE) {
-                    self.difficulty = Difficulty::ALL[self.menu_index];
-                    let _ = self.begin();
+                    match MenuItem::ALL[self.menu_index] {
+                        MenuItem::NewGame => {
+                            self.diff_index = self.difficulty as usize;
+                            self.mode = Mode::Difficulty;
+                        }
+                        MenuItem::Story => self.mode = Mode::Story,
+                        MenuItem::Help => self.mode = Mode::Help,
+                    }
                 } else {
                     self.draw_menu();
+                }
+            }
+            Mode::Difficulty => {
+                let rising = |bit: u32| (input & bit != 0) && (prev & bit == 0);
+                let n = Difficulty::ALL.len();
+                if rising(input::UP) {
+                    self.diff_index = (self.diff_index + n - 1) % n;
+                }
+                if rising(input::DOWN) {
+                    self.diff_index = (self.diff_index + 1) % n;
+                }
+                if rising(input::JUMP) || rising(input::FIRE) {
+                    self.difficulty = Difficulty::ALL[self.diff_index];
+                    let _ = self.begin();
+                } else {
+                    self.draw_difficulty();
+                }
+            }
+            Mode::Story | Mode::Help => {
+                let rising = |bit: u32| (input & bit != 0) && (prev & bit == 0);
+                if rising(input::JUMP) || rising(input::FIRE) {
+                    self.mode = Mode::Menu;
+                } else if matches!(self.mode, Mode::Story) {
+                    self.draw_story();
+                } else {
+                    self.draw_help();
                 }
             }
             Mode::Playing => {
@@ -567,15 +628,30 @@ impl Game {
         matches!(self.mode, Mode::Title)
     }
 
-    /// Whether the difficulty menu is showing.
+    /// Whether the main menu (New Game / Story / Help) is showing.
     pub fn on_menu(&self) -> bool {
         matches!(self.mode, Mode::Menu)
     }
 
+    /// Whether the difficulty select is showing.
+    pub fn on_difficulty(&self) -> bool {
+        matches!(self.mode, Mode::Difficulty)
+    }
+
+    /// Whether the story screen is showing.
+    pub fn on_story(&self) -> bool {
+        matches!(self.mode, Mode::Story)
+    }
+
+    /// Whether the help screen is showing.
+    pub fn on_help(&self) -> bool {
+        matches!(self.mode, Mode::Help)
+    }
+
     /// The highlighted/chosen difficulty label ("EASY"/"NORMAL"/"HARD").
     pub fn difficulty(&self) -> &'static str {
-        let shown = if self.on_menu() {
-            Difficulty::ALL[self.menu_index]
+        let shown = if self.on_difficulty() {
+            Difficulty::ALL[self.diff_index]
         } else {
             self.difficulty
         };
@@ -763,7 +839,8 @@ impl Game {
                     }
                 }
             }
-            Mode::Title | Mode::Menu => out.fill(0.0), // silence on the title/menu screens
+            // Silence on every non-playing screen.
+            Mode::Title | Mode::Menu | Mode::Difficulty | Mode::Story | Mode::Help => out.fill(0.0),
             Mode::Playing => self.fill_sfx(out, sample_rate),
         }
     }
@@ -823,7 +900,9 @@ impl Game {
         draw_text(fb, fonts, centered(keys, 1), 140, keys, 1, Some(7));
     }
 
-    fn draw_menu(&mut self) {
+    /// A vertical list of highlighted options with a '>' pointer, shared by the
+    /// main menu and the difficulty select.
+    fn draw_option_screen(&mut self, header: &str, labels: &[&'static str], index: usize, hint: &str) {
         for b in self.framebuffer.iter_mut() {
             *b = 1; // blue background, like the title
         }
@@ -834,22 +913,89 @@ impl Game {
 
         let title = "COMMANDER KEEN";
         draw_text(fb, fonts, centered(title, 2), 24, title, 2, Some(15));
-        let prompt = "SELECT DIFFICULTY";
-        draw_text(fb, fonts, centered(prompt, 1), 64, prompt, 1, Some(14));
+        draw_text(fb, fonts, centered(header, 1), 64, header, 1, Some(14));
 
-        for (i, d) in Difficulty::ALL.iter().enumerate() {
-            let label = d.label();
+        for (i, label) in labels.iter().enumerate() {
             let y = 92 + i as i32 * 16;
             let x = centered(label, 1);
-            let selected = i == self.menu_index;
+            let selected = i == index;
             draw_text(fb, fonts, x, y, label, 1, Some(if selected { 15 } else { 7 }));
             if selected {
                 draw_text(fb, fonts, x - 16, y, ">", 1, Some(14));
             }
         }
 
-        let hint = "UP DOWN CHOOSE   SPACE START";
-        draw_text(fb, fonts, centered(hint, 1), 160, hint, 1, Some(7));
+        draw_text(fb, fonts, centered(hint, 1), 164, hint, 1, Some(7));
+    }
+
+    fn draw_menu(&mut self) {
+        let labels: Vec<&'static str> = MenuItem::ALL.iter().map(|m| m.label()).collect();
+        self.draw_option_screen("MAROONED ON MARS", &labels, self.menu_index, "UP DOWN CHOOSE   SPACE SELECT");
+    }
+
+    fn draw_difficulty(&mut self) {
+        let labels: Vec<&'static str> = Difficulty::ALL.iter().map(|d| d.label()).collect();
+        self.draw_option_screen("SELECT DIFFICULTY", &labels, self.diff_index, "UP DOWN CHOOSE   SPACE START");
+    }
+
+    /// Render a full-screen page of centred text lines over the blue backdrop.
+    fn draw_page(&mut self, header: &str, lines: &[&str]) {
+        for b in self.framebuffer.iter_mut() {
+            *b = 1;
+        }
+        let Some(graphics) = self.graphics.as_ref() else { return };
+        let fonts = &graphics.fonts;
+        let fb: &mut [u8] = &mut self.framebuffer[..];
+        let centered = |text: &str| (WIDTH as i32 - text.len() as i32 * 8) / 2;
+
+        draw_text(fb, fonts, centered(header), 12, header, 1, Some(15));
+        let mut y = 34;
+        for line in lines {
+            draw_text(fb, fonts, centered(line), y, line, 1, Some(14));
+            y += 11;
+        }
+        let back = "PRESS SPACE TO RETURN";
+        draw_text(fb, fonts, centered(back), 190, back, 1, Some(7));
+    }
+
+    fn draw_story(&mut self) {
+        self.draw_page(
+            "THE STORY",
+            &[
+                "BILLY BLAZE, EIGHT-YEAR-OLD",
+                "GENIUS, BUILDS A STARSHIP FROM",
+                "SOUP CANS AND RUBBER CEMENT,",
+                "DONS HIS FOOTBALL HELMET, AND",
+                "BECOMES COMMANDER KEEN -",
+                "DEFENDER OF THE EARTH.",
+                "",
+                "WHILE KEEN EXPLORES MARS, THE",
+                "VORTICONS STEAL FOUR PARTS OF",
+                "HIS SHIP AND HIDE THEM IN THEIR",
+                "CITIES. GET ALL FOUR BACK TO",
+                "FLY HOME - BEFORE THE SITTER",
+                "WAKES UP!",
+            ],
+        );
+    }
+
+    fn draw_help(&mut self) {
+        self.draw_page(
+            "HOW TO PLAY",
+            &[
+                "ARROWS    WALK AND CLIMB",
+                "SPACE     JUMP",
+                "CTRL      FIRE RAYGUN",
+                "DOWN+SPACE  POGO - ONCE FOUND",
+                "",
+                "COLLECT ALL FOUR SHIP PARTS.",
+                "GRAB KEYCARDS TO OPEN DOORS.",
+                "STUN OR DODGE THE MARTIANS -",
+                "THE ROBOTS CANNOT BE HURT.",
+                "ON THE MAP, PRESS UP TO ENTER",
+                "A CITY.",
+            ],
+        );
     }
 
     fn draw_test_pattern(&mut self) {
@@ -999,9 +1145,13 @@ mod tests {
         game.title().expect("title");
         assert!(game.on_title());
 
-        // Space opens the difficulty menu (default NORMAL highlighted).
+        // Space opens the main menu (NEW GAME highlighted first).
         game.tick(input::JUMP);
-        assert!(game.on_menu(), "Space opens the difficulty menu");
+        assert!(game.on_menu(), "Space opens the main menu");
+        // Selecting NEW GAME opens the difficulty select (default NORMAL).
+        game.tick(0);
+        game.tick(input::JUMP);
+        assert!(game.on_difficulty(), "NEW GAME opens the difficulty select");
         assert_eq!(game.difficulty(), "NORMAL");
 
         // Up wraps to EASY; two Downs land on HARD. (A release between presses
@@ -1019,8 +1169,44 @@ mod tests {
         game.tick(0);
         game.tick(input::JUMP);
         assert!(game.on_map(), "confirming starts the game");
-        assert!(!game.on_menu());
+        assert!(!game.on_difficulty());
         assert_eq!(game.lives(), 3, "Hard starts with three lives");
+    }
+
+    #[test]
+    fn story_and_help_screens_open_and_return() {
+        if game_file("KEEN1.EXE").is_none() {
+            eprintln!("skipping: game/ not present");
+            return;
+        }
+        let mut game = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL01.CK1"] {
+            game.load_file(name, &game_file(name).unwrap());
+        }
+        game.title().expect("title");
+        game.tick(input::JUMP); // -> main menu (NEW GAME)
+        assert!(game.on_menu());
+
+        // Down to STORY, select it, then return with Space.
+        game.tick(0);
+        game.tick(input::DOWN);
+        game.tick(0);
+        game.tick(input::JUMP);
+        assert!(game.on_story(), "STORY opens the story screen");
+        assert!(game.framebuffer().iter().any(|&i| i != 0 && i != 1), "story text is drawn");
+        game.tick(0);
+        game.tick(input::JUMP);
+        assert!(game.on_menu(), "Space returns from the story to the menu");
+
+        // From STORY (still highlighted), one Down reaches HELP; select it.
+        game.tick(0);
+        game.tick(input::DOWN);
+        game.tick(0);
+        game.tick(input::JUMP);
+        assert!(game.on_help(), "HELP opens the help screen");
+        game.tick(0);
+        game.tick(input::FIRE);
+        assert!(game.on_menu(), "a key returns from help to the menu");
     }
 
     #[test]
