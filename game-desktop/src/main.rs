@@ -79,6 +79,27 @@ fn main() {
         if window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No) && (game.game_over() || game.won()) {
             let _ = game.restart();
         }
+        // F2 saves, F3 loads (SAVED0.CK1 in the game directory).
+        let save_path = dir.join("SAVED0.CK1");
+        if window.is_key_pressed(Key::F2, minifb::KeyRepeat::No) {
+            if let Err(e) = std::fs::write(&save_path, game.save()) {
+                eprintln!("could not save: {e}");
+            } else {
+                println!("saved to {}", save_path.display());
+            }
+        }
+        if window.is_key_pressed(Key::F3, minifb::KeyRepeat::No) {
+            match std::fs::read(&save_path) {
+                Ok(bytes) => {
+                    if let Err(e) = game.load_save(&bytes) {
+                        eprintln!("could not load: {e}");
+                    } else {
+                        println!("loaded from {}", save_path.display());
+                    }
+                }
+                Err(e) => eprintln!("no saved game ({e})"),
+            }
+        }
 
         let bits = read_input(&window);
         let mut steps = 0;

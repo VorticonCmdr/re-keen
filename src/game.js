@@ -70,10 +70,27 @@ async function main() {
   };
   window.addEventListener('keydown', onKey(true));
   window.addEventListener('keyup', onKey(false));
-  // Enter restarts once the game is over or won.
+  // Enter restarts when over/won; S saves, L loads (92-byte Keen save format,
+  // kept in localStorage as base64).
+  const SAVE_KEY = 'keen1-save';
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'Enter' && playing && (game.game_over() || game.won())) {
+    if (!playing) return;
+    if (e.code === 'Enter' && (game.game_over() || game.won())) {
       try { game.restart(); input = 0; } catch (err) { console.error('restart failed', err); }
+    } else if (e.code === 'KeyS') {
+      try {
+        localStorage.setItem(SAVE_KEY, btoa(String.fromCharCode(...game.save())));
+        console.log('game saved');
+      } catch (err) { console.error('save failed', err); }
+    } else if (e.code === 'KeyL') {
+      const stored = localStorage.getItem(SAVE_KEY);
+      if (stored) {
+        try {
+          game.load_save(Uint8Array.from(atob(stored), (c) => c.charCodeAt(0)));
+          input = 0;
+          console.log('game loaded');
+        } catch (err) { console.error('load failed', err); }
+      }
     }
   });
 
@@ -98,7 +115,7 @@ async function main() {
       } else if (game.game_over()) {
         status.textContent = `Game over · Score ${game.score()} — press Enter to play again.`;
       } else if (game.on_map()) {
-        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · ${game.lives()} lives · Score ${game.score()} — ← ↑ → ↓ walk, ↑/Space enters a level.`;
+        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · ${game.lives()} lives · Score ${game.score()} — ← ↑ → ↓ walk, ↑/Space enters, S/L save/load.`;
       } else {
         const n = String(game.current_level()).padStart(2, '0');
         const pogo = game.has_pogo() ? (game.pogo_active() ? ' · POGO' : ' · pogo (↓+Space)') : '';

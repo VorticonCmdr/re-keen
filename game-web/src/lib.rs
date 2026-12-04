@@ -110,6 +110,16 @@ impl WebGame {
         self.game.restart()
     }
 
+    /// Serialize to the 92-byte Keen saved-game format.
+    pub fn save(&self) -> Vec<u8> {
+        self.game.save()
+    }
+
+    /// Restore from a 92-byte saved game.
+    pub fn load_save(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.game.load_save(bytes)
+    }
+
     /// Debug: player world x/y and camera x/y, as [px, py, camx, camy].
     pub fn debug_state(&self) -> Vec<f32> {
         self.game.debug_state()

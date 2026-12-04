@@ -170,7 +170,9 @@ impl Game {
     /// Decode graphics (EGAHEAD/EGALATCH/EGASPRIT) and the tile-info from the
     /// executable (KEEN1.EXE), then start on the overworld map (LEVEL80),
     /// falling back to LEVEL01 as a single level if there is no map.
-    pub fn begin(&mut self) -> Result<(), String> {
+    /// Decode graphics, tile-info and sounds from the loaded files. Idempotent;
+    /// shared by [`Game::begin`] and [`Game::load_save`].
+    fn decode_assets(&mut self) -> Result<(), String> {
         let graphics = read_graphics(
             self.file("EGAHEAD.CK1")?,
             self.file("EGALATCH.CK1")?,
@@ -195,6 +197,11 @@ impl Game {
         self.sounds = sounds;
         self.active_sound = None;
         self.active_priority = 0;
+        Ok(())
+    }
+
+    pub fn begin(&mut self) -> Result<(), String> {
+        self.decode_assets()?;
         self.score = 0;
         self.exit_reached = false;
         self.levels_done = [false; 17];
@@ -505,6 +512,102 @@ impl Game {
         self.begin()
     }
 
+    /// Serialize to the 92-byte Keen 1-3 saved-game format (SAVEDx.CKy).
+    pub fn save(&self) -> Vec<u8> {
+        fn p16(b: &mut [u8], o: usize, v: u16) {
+            b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        fn pi16(b: &mut [u8], o: usize, v: i16) {
+            b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        fn pi32(b: &mut [u8], o: usize, v: i32) {
+            b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let flag = |x: bool| if x { 1u16 } else { 0 };
+
+        let mut b = vec![0u8; 92];
+        // Possession: battery, vacuum, joystick, pogo, whiskey, then four keys.
+        p16(&mut b, 0, flag(self.parts[1]));
+        p16(&mut b, 2, flag(self.parts[2]));
+        p16(&mut b, 4, flag(self.parts[0]));
+        p16(&mut b, 6, flag(self.has_pogo));
+        p16(&mut b, 8, flag(self.parts[3]));
+        for k in 0..4 {
+            p16(&mut b, 10 + k * 2, flag(self.keys[k]));
+        }
+        // Level completion (16 levels).
+        for i in 0..16 {
+            p16(&mut b, 18 + i * 2, flag(self.levels_done[i + 1]));
+        }
+        pi16(&mut b, 50, self.lives as i16);
+        p16(&mut b, 52, self.ammo() as u16);
+        pi32(&mut b, 54, self.score as i32);
+        // World-map position (256 units per pixel) when on the map.
+        let (mx, my) = if self.on_map {
+            self.world.as_ref().map(|w| (w.player.x, w.player.y)).unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        pi32(&mut b, 58, (mx * 256.0) as i32);
+        pi32(&mut b, 62, (my * 256.0) as i32);
+        pi32(&mut b, 66, self.camera_x * 256);
+        pi32(&mut b, 70, self.camera_y * 256);
+        // 74..92: episode-2 city flags, unused in Keen 1 (left zero).
+        b
+    }
+
+    /// Restore from a 92-byte saved game, returning to the map. Re-decodes
+    /// assets from the loaded files, so it works before or after [`begin`].
+    pub fn load_save(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() < 92 {
+            return Err("saved game is too small".into());
+        }
+        self.decode_assets()?;
+        fn r16(b: &[u8], o: usize) -> u16 {
+            u16::from_le_bytes([b[o], b[o + 1]])
+        }
+        fn ri16(b: &[u8], o: usize) -> i16 {
+            i16::from_le_bytes([b[o], b[o + 1]])
+        }
+        fn ri32(b: &[u8], o: usize) -> i32 {
+            i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+        }
+
+        self.parts[1] = r16(bytes, 0) != 0;
+        self.parts[2] = r16(bytes, 2) != 0;
+        self.parts[0] = r16(bytes, 4) != 0;
+        self.has_pogo = r16(bytes, 6) != 0;
+        self.parts[3] = r16(bytes, 8) != 0;
+        for k in 0..4 {
+            self.keys[k] = r16(bytes, 10 + k * 2) != 0;
+        }
+        for i in 0..16 {
+            self.levels_done[i + 1] = r16(bytes, 18 + i * 2) != 0;
+        }
+        self.lives = ri16(bytes, 50) as i32;
+        self.carry_ammo = r16(bytes, 52) as u32;
+        self.score = ri32(bytes, 54) as u32;
+        self.has_raygun = false; // not represented in the format
+        self.won = self.parts.iter().all(|&p| p);
+        self.game_over = self.lives <= 0;
+        self.exit_reached = self.levels_done[1..=16].iter().all(|&d| d);
+        self.mode = Mode::Playing;
+
+        // Resume on the map at the saved position.
+        self.open_map()?;
+        let mx = ri32(bytes, 58) as f32 / 256.0;
+        let my = ri32(bytes, 62) as f32 / 256.0;
+        if mx != 0.0 || my != 0.0 {
+            if let Some(w) = self.world.as_mut() {
+                w.player.x = mx;
+                w.player.y = my;
+            }
+        }
+        self.camera_x = ri32(bytes, 66) / 256;
+        self.camera_y = ri32(bytes, 70) / 256;
+        Ok(())
+    }
+
     /// Remaining raygun ammo (carried between levels).
     pub fn ammo(&self) -> u32 {
         if self.on_map {
@@ -680,6 +783,49 @@ mod tests {
         assert!(game.on_map());
         assert_eq!(game.levels_done(), 0, "restart clears progress");
         assert_eq!(game.lives(), START_LIVES);
+    }
+
+    #[test]
+    fn save_round_trips_through_the_documented_format() {
+        if game_file("KEEN1.EXE").is_none() {
+            return;
+        }
+        let mut game = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL01.CK1"] {
+            game.load_file(name, &game_file(name).unwrap());
+        }
+        game.begin().unwrap();
+        // Set a distinctive state.
+        game.parts = [true, false, true, false]; // joystick + vacuum
+        game.has_pogo = true;
+        game.keys = [false, true, false, false];
+        game.levels_done[3] = true;
+        game.levels_done[7] = true;
+        game.lives = 2;
+        game.carry_ammo = 9;
+        game.score = 12345;
+
+        let bytes = game.save();
+        assert_eq!(bytes.len(), 92);
+        // Documented offsets: joystick@4, pogo@6, battery@0, score@54.
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 1, "joystick flag");
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 1, "pogo flag");
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 0, "no battery");
+        assert_eq!(i32::from_le_bytes([bytes[54], bytes[55], bytes[56], bytes[57]]), 12345);
+
+        let mut restored = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1"] {
+            restored.load_file(name, &game_file(name).unwrap());
+        }
+        restored.load_save(&bytes).unwrap();
+        assert!(restored.on_map());
+        assert_eq!(restored.parts(), 2);
+        assert!(restored.has_pogo());
+        assert_eq!(restored.keys(), 1);
+        assert_eq!(restored.levels_done(), 2);
+        assert_eq!(restored.lives(), 2);
+        assert_eq!(restored.ammo(), 9);
+        assert_eq!(restored.score(), 12345);
     }
 
     #[test]
