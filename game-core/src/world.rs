@@ -146,6 +146,9 @@ pub struct StepEvents {
     pub hit_wall: bool,
     /// On the overworld map: the level the player just chose to enter (1..=16).
     pub enter_level: Option<u8>,
+    /// Level cells of keycard doors just opened (to clear from the tile map).
+    pub opened_doors: [Option<usize>; 8],
+    pub opened_count: usize,
 }
 
 /// The gameplay state for one level.
@@ -288,7 +291,7 @@ impl World {
     }
 
     /// Advance one tick. Returns what the player touched.
-    pub fn step(&mut self, input: u32, level: &Level, info: &[TileInfo]) -> StepEvents {
+    pub fn step(&mut self, input: u32, level: &Level, info: &[TileInfo], keys: [bool; 4]) -> StepEvents {
         if self.kind == WorldKind::Map {
             return self.map_step(input, level, info);
         }
@@ -360,6 +363,7 @@ impl World {
 
         // --- interactions ---
         self.scan_tiles(level, info, &mut events);
+        self.detect_doors(level, info, keys, &mut events);
         for item in events.picked_up.iter().take(events.picked_count).flatten() {
             if item.1 == 15 {
                 self.ammo += 5; // raygun
@@ -435,6 +439,42 @@ impl World {
             }
         }
         events
+    }
+
+    /// Open a keycard door when Keen is up against it and holds the matching
+    /// key: records the whole vertical run of door tiles to be cleared.
+    fn detect_doors(&self, level: &Level, info: &[TileInfo], keys: [bool; 4], events: &mut StepEvents) {
+        let p = &self.player;
+        let w = level.width as i32;
+        let h = level.height as i32;
+        let m = 3.0; // reach a few pixels into an adjacent door
+        let x0 = ((p.x - m) / T).floor() as i32;
+        let x1 = ((p.x + p.w - 1.0 + m) / T).floor() as i32;
+        let y0 = ((p.y - m) / T).floor() as i32;
+        let y1 = ((p.y + p.h - 1.0 + m) / T).floor() as i32;
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                let Some(beh) = door_behaviour(level, info, cx, cy) else { continue };
+                if !keys[(beh - 2) as usize] {
+                    continue;
+                }
+                // Walk to the top of this door's vertical run, then clear down.
+                let mut top = cy;
+                while top > 0 && door_behaviour(level, info, cx, top - 1) == Some(beh) {
+                    top -= 1;
+                }
+                let mut yy = top;
+                while yy < h && door_behaviour(level, info, cx, yy) == Some(beh) {
+                    let cell = (yy * w + cx) as usize;
+                    let already = events.opened_doors[..events.opened_count].iter().any(|&c| c == Some(cell));
+                    if !already && events.opened_count < events.opened_doors.len() {
+                        events.opened_doors[events.opened_count] = Some(cell);
+                        events.opened_count += 1;
+                    }
+                    yy += 1;
+                }
+            }
+        }
     }
 
     fn scan_tiles(&self, level: &Level, info: &[TileInfo], events: &mut StepEvents) {
@@ -596,6 +636,15 @@ fn overlap(ax: f32, ay: f32, aw: f32, ah: f32, bx: f32, by: f32, bw: f32, bh: f3
 
 /// Is the given tile edge solid? Out-of-map is a wall on the sides and a floor
 /// below; above the map is open sky.
+/// The keycard-door behaviour (2..=5) of the tile at (`cx`, `cy`), if any.
+fn door_behaviour(level: &Level, info: &[TileInfo], cx: i32, cy: i32) -> Option<i16> {
+    if cx < 0 || cy < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
+        return None;
+    }
+    let beh = info.get(level.tiles[(cy as usize) * level.width + cx as usize] as usize)?.behaviour;
+    (2..=5).contains(&beh).then_some(beh)
+}
+
 fn edge_solid(level: &Level, info: &[TileInfo], cx: i32, cy: i32, edge: Edge) -> bool {
     if cy < 0 {
         return false;
@@ -606,6 +655,11 @@ fn edge_solid(level: &Level, info: &[TileInfo], cx: i32, cy: i32, edge: Edge) ->
     let Some(ti) = info.get(level.tiles[(cy as usize) * level.width + cx as usize] as usize) else {
         return false;
     };
+    // Keycard doors (behaviours 2..=5) block from every side until opened (their
+    // raw collision flags are only top/bottom, so the engine special-cases them).
+    if (2..=5).contains(&ti.behaviour) {
+        return true;
+    }
     match edge {
         Edge::Top => ti.top > 0,
         Edge::Right => ti.right > 0,
@@ -747,7 +801,7 @@ mod tests {
         let level = make_level(|_, _, _| {});
         let mut world = World::new(&level, &graphics());
         for _ in 0..120 {
-            world.step(0, &level, &info());
+            world.step(0, &level, &info(), [false; 4]);
         }
         assert!(world.player.on_ground);
         assert!((world.player.y + world.player.h - (6.0 * 16.0)).abs() < 0.01);
@@ -759,14 +813,42 @@ mod tests {
         let i = info();
         let mut world = World::new(&level, &graphics());
         for _ in 0..60 {
-            world.step(0, &level, &i);
+            world.step(0, &level, &i, [false; 4]);
         }
-        world.step(input::JUMP, &level, &i);
+        world.step(input::JUMP, &level, &i, [false; 4]);
         assert!(!world.player.on_ground);
         for _ in 0..120 {
-            world.step(0, &level, &i);
+            world.step(0, &level, &i, [false; 4]);
         }
         assert!(world.player.on_ground);
+    }
+
+    #[test]
+    fn keycard_door_blocks_then_opens_with_key() {
+        // tile 2 is a door (behaviour 2): only top/bottom collision in its info,
+        // but edge_solid must still treat it as a full barrier until opened.
+        let i = vec![
+            TileInfo::default(),
+            TileInfo { frames: 1, behaviour: 0, top: 1, right: 1, bottom: 1, left: 1 },
+            TileInfo { frames: 1, behaviour: 2, top: 1, right: 0, bottom: 1, left: 0 },
+        ];
+        let level = make_level(|tiles, _, width| {
+            tiles[5 * width + 6] = 2; // a door tile on Keen's row, to his right
+        });
+        let mut world = World::new(&level, &graphics());
+        // Walk right into the door without the key: blocked before column 6.
+        for _ in 0..60 {
+            world.step(input::RIGHT, &level, &i, [false; 4]);
+        }
+        assert!(world.player.x < 6.0 * 16.0, "the closed door blocks Keen");
+        // With Key 1 (behaviour 18 -> index 0) the door opens.
+        let mut opened = false;
+        for _ in 0..5 {
+            if world.step(input::RIGHT, &level, &i, [true, false, false, false]).opened_count > 0 {
+                opened = true;
+            }
+        }
+        assert!(opened, "the matching key opens the door");
     }
 
     #[test]
@@ -780,10 +862,10 @@ mod tests {
         let i = info();
         let mut world = World::new(&level, &graphics());
         for _ in 0..30 {
-            world.step(0, &level, &i);
+            world.step(0, &level, &i, [false; 4]);
         }
         for _ in 0..80 {
-            world.step(input::RIGHT, &level, &i);
+            world.step(input::RIGHT, &level, &i, [false; 4]);
         }
         assert!(world.player.x + world.player.w <= 96.0 + 0.01);
     }
@@ -800,7 +882,7 @@ mod tests {
         let mut world = World::new(&level, &graphics());
         let mut got = false;
         for _ in 0..30 {
-            let e = world.step(0, &level, &i);
+            let e = world.step(0, &level, &i, [false; 4]);
             if e.picked_count > 0 && e.picked_up[0].map(|(_, b)| b) == Some(6) {
                 got = true;
             }
@@ -819,7 +901,7 @@ mod tests {
         let spawn = (world.player.x, world.player.y);
         let mut died = false;
         for _ in 0..10 {
-            if world.step(0, &level, &i).died {
+            if world.step(0, &level, &i, [false; 4]).died {
                 died = true;
             }
         }
@@ -838,7 +920,7 @@ mod tests {
         let mut world = World::new(&level, &graphics());
         assert_eq!(world.actors()[0].facing, Facing::Left, "Gargs start facing left");
         for _ in 0..20 {
-            world.step(0, &level, &i); // settle; Keen is to the Garg's right
+            world.step(0, &level, &i, [false; 4]); // settle; Keen is to the Garg's right
         }
         assert_eq!(world.actors()[0].facing, Facing::Right, "the Garg charges toward Keen");
     }
@@ -852,14 +934,14 @@ mod tests {
         let mut world = World::new(&level, &graphics());
         world.grant_pogo();
         for _ in 0..40 {
-            world.step(0, &level, &i);
+            world.step(0, &level, &i, [false; 4]);
         }
         let ground = world.player.y;
-        world.step(input::DOWN | input::JUMP, &level, &i);
+        world.step(input::DOWN | input::JUMP, &level, &i, [false; 4]);
         assert!(world.pogo_active(), "Down+Jump turns the pogo on");
         let mut apex = world.player.y;
         for _ in 0..60 {
-            world.step(0, &level, &i);
+            world.step(0, &level, &i, [false; 4]);
             apex = apex.min(world.player.y);
         }
         let pogo_height = ground - apex;
@@ -867,13 +949,13 @@ mod tests {
         // A plain jump from the same spot, for comparison.
         let mut plain = World::new(&level, &graphics());
         for _ in 0..40 {
-            plain.step(0, &level, &i);
+            plain.step(0, &level, &i, [false; 4]);
         }
         let g2 = plain.player.y;
         let mut apex2 = plain.player.y;
-        plain.step(input::JUMP, &level, &i);
+        plain.step(input::JUMP, &level, &i, [false; 4]);
         for _ in 0..60 {
-            plain.step(0, &level, &i);
+            plain.step(0, &level, &i, [false; 4]);
             apex2 = apex2.min(plain.player.y);
         }
         let jump_height = g2 - apex2;
@@ -892,9 +974,9 @@ mod tests {
         assert!(world.actors().is_empty(), "the map spawns no enemies");
         // Walk right onto the entrance (no gravity on the map), then press Up.
         for _ in 0..6 {
-            world.step(input::RIGHT, &level, &i);
+            world.step(input::RIGHT, &level, &i, [false; 4]);
         }
-        let e = world.step(input::UP, &level, &i);
+        let e = world.step(input::UP, &level, &i, [false; 4]);
         assert_eq!(e.enter_level, Some(3));
     }
 
@@ -907,12 +989,12 @@ mod tests {
         let mut world = World::new(&level, &graphics());
         assert_eq!(world.actors().len(), 1);
         for _ in 0..20 {
-            world.step(0, &level, &i); // settle onto the floor
+            world.step(0, &level, &i, [false; 4]); // settle onto the floor
         }
         // Fire once (rising edge), facing right; the shot may already connect.
-        let mut killed = world.step(input::FIRE, &level, &i).hit_enemy;
+        let mut killed = world.step(input::FIRE, &level, &i, [false; 4]).hit_enemy;
         for _ in 0..20 {
-            if world.step(0, &level, &i).hit_enemy {
+            if world.step(0, &level, &i, [false; 4]).hit_enemy {
                 killed = true;
             }
         }
@@ -930,7 +1012,7 @@ mod tests {
         assert_eq!(world.actors().len(), 1);
         let start = world.actors()[0].x;
         for _ in 0..60 {
-            world.step(0, &level, &i);
+            world.step(0, &level, &i, [false; 4]);
         }
         // It moved and stayed on the floor (did not fall through).
         let a = &world.actors()[0];

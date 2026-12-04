@@ -305,18 +305,26 @@ impl Game {
 
     /// Step gameplay and apply what the player touched to the level/score/sound.
     fn step_world(&mut self, input: u32) {
+        let keys = self.keys;
         let events;
         {
             let (Some(world), Some(level)) = (self.world.as_mut(), self.level.as_mut()) else {
                 return;
             };
-            events = world.step(input, level, &self.tileinfo);
+            events = world.step(input, level, &self.tileinfo, keys);
             // Remove collected tiles while we hold the level.
             for item in events.picked_up.iter().take(events.picked_count).flatten() {
                 level.tiles[item.0] = 0;
             }
+            // Clear the tiles of any keycard door that just opened.
+            for door in events.opened_doors.iter().take(events.opened_count).flatten() {
+                level.tiles[*door] = 0;
+            }
         }
 
+        if events.opened_count > 0 {
+            self.play_sound("DOOROPENSND");
+        }
         if events.jumped {
             self.play_sound("KEENJUMPSND");
         }
