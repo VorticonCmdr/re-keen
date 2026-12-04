@@ -353,7 +353,8 @@ impl World {
         }
 
         // --- enemies and shots ---
-        step_actors(&mut self.actors, level, info);
+        let keen = (self.player.x, self.player.y);
+        step_actors(&mut self.actors, level, info, keen);
         step_shots(&mut self.shots, &mut self.actors, level, info, &mut events);
         self.actors.retain(|a| a.alive);
 
@@ -497,9 +498,23 @@ impl World {
 
 /// Step every enemy: gravity, walk in the facing direction, turn at walls and
 /// at ledges so they stay on their platform.
-fn step_actors(actors: &mut [Actor], level: &Level, info: &[TileInfo]) {
+const GARG_KIND: u16 = 2;
+const GARG_AGGRO_X: f32 = 6.0 * T; // how close Keen must be for a Garg to charge
+
+fn step_actors(actors: &mut [Actor], level: &Level, info: &[TileInfo], player: (f32, f32)) {
     for a in actors.iter_mut() {
         a.vy = (a.vy + GRAVITY).min(MAX_FALL);
+
+        // Gargs are aggressive: when Keen is near and roughly level, they turn to
+        // charge him (a documented Garg trait; the walk-and-turn below still keeps
+        // them from walking off ledges or into walls). Yorps just wander.
+        if a.kind == GARG_KIND
+            && (a.y - player.1).abs() < T
+            && (a.x - player.0).abs() < GARG_AGGRO_X
+        {
+            a.facing = if player.0 < a.x { Facing::Left } else { Facing::Right };
+        }
+
         let dir = match a.facing {
             Facing::Right => 1.0,
             Facing::Left => -1.0,
@@ -809,6 +824,22 @@ mod tests {
         }
         assert!(died);
         assert_eq!((world.player.x, world.player.y), spawn); // respawned
+    }
+
+    #[test]
+    fn garg_charges_toward_keen() {
+        // A Garg (code 2) to Keen's left should turn to face right (toward Keen),
+        // overriding its default leftward wandering.
+        let level = make_level(|_, objects, width| {
+            objects[5 * width + 1] = 2;
+        });
+        let i = info();
+        let mut world = World::new(&level, &graphics());
+        assert_eq!(world.actors()[0].facing, Facing::Left, "Gargs start facing left");
+        for _ in 0..20 {
+            world.step(0, &level, &i); // settle; Keen is to the Garg's right
+        }
+        assert_eq!(world.actors()[0].facing, Facing::Right, "the Garg charges toward Keen");
     }
 
     #[test]
