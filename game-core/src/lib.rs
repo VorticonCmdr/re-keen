@@ -410,7 +410,10 @@ impl Game {
 
     /// Blit the visible tiles, then composite the player sprite over them.
     fn render_level(&mut self) {
-        let Game { graphics, level, world, framebuffer, camera_x, camera_y, .. } = self;
+        // Animated tiles cycle through a run of 2 or 4 consecutive frames a few
+        // times a second; the map stores the run's base tile.
+        let anim = (self.tick / 8) as usize;
+        let Game { graphics, level, world, framebuffer, camera_x, camera_y, tileinfo, .. } = self;
         let (Some(graphics), Some(level)) = (graphics.as_ref(), level.as_ref()) else { return };
         let fb = &mut framebuffer[..];
         fb.fill(0);
@@ -431,7 +434,12 @@ impl Game {
                 if cell_x < 0 || cell_x >= width {
                     continue;
                 }
-                let index = level.tiles[(cell_y * width + cell_x) as usize] as usize;
+                let mut index = level.tiles[(cell_y * width + cell_x) as usize] as usize;
+                if let Some(ti) = tileinfo.get(index) {
+                    if ti.frames >= 2 {
+                        index += anim % ti.frames as usize;
+                    }
+                }
                 let Some(tile) = graphics.tiles.get(index) else { continue };
                 let px = (world_x % TILE as i32) as usize;
                 fb[sy * WIDTH + sx] = tile[py * TILE + px];
