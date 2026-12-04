@@ -21,6 +21,8 @@ const GRAVITY: f32 = 0.5;
 const MAX_FALL: f32 = 9.0;
 const WALK_SPEED: f32 = 2.0;
 const JUMP_VELOCITY: f32 = -7.5;
+const SHOT_SPEED: f32 = 6.0;
+const START_AMMO: u32 = 5;
 
 const T: f32 = TILE as f32;
 const EPS: f32 = 0.001;
@@ -72,11 +74,22 @@ pub struct Actor {
     pub facing: Facing,
     pub on_ground: bool,
     pub anim: u32,
+    pub alive: bool,
     right_base: &'static str,
     left_base: &'static str,
     stand: &'static str,
     frames: u32,
     speed: f32,
+}
+
+/// A raygun shot travelling horizontally.
+pub struct Shot {
+    pub x: f32,
+    pub y: f32,
+    vx: f32,
+    pub w: f32,
+    pub h: f32,
+    life: u32,
 }
 
 /// Per-species sprite names, walk-frame count and speed, keyed by object code.
@@ -118,12 +131,17 @@ pub struct StepEvents {
     pub reached_exit: bool,
     pub died: bool,
     pub jumped: bool,
+    pub fired: bool,
+    pub hit_enemy: bool,
+    pub hit_wall: bool,
 }
 
 /// The gameplay state for one level.
 pub struct World {
     pub player: Player,
     actors: Vec<Actor>,
+    shots: Vec<Shot>,
+    ammo: u32,
     prev_input: u32,
     spawn_x: f32,
     spawn_y: f32,
@@ -166,6 +184,7 @@ impl World {
                     facing: Facing::Left,
                     on_ground: false,
                     anim: 0,
+                    alive: true,
                     right_base: right,
                     left_base: left,
                     stand,
@@ -193,11 +212,19 @@ impl World {
             anim: 0,
             alive: true,
         };
-        World { player, actors, prev_input: 0, spawn_x: x, spawn_y: y }
+        World { player, actors, shots: Vec::new(), ammo: START_AMMO, prev_input: 0, spawn_x: x, spawn_y: y }
     }
 
     pub fn actors(&self) -> &[Actor] {
         &self.actors
+    }
+
+    pub fn shots(&self) -> &[Shot] {
+        &self.shots
+    }
+
+    pub fn ammo(&self) -> u32 {
+        self.ammo
     }
 
     /// Advance one tick. Returns what the player touched.
@@ -209,6 +236,7 @@ impl World {
         let right = input & input::RIGHT != 0;
         let jump = input & input::JUMP != 0;
         let jump_pressed = jump && (self.prev_input & input::JUMP == 0);
+        let fire_pressed = (input & input::FIRE != 0) && (self.prev_input & input::FIRE == 0);
         self.prev_input = input;
 
         let p = &mut self.player;
@@ -236,11 +264,28 @@ impl World {
             p.anim = p.anim.wrapping_add(1);
         }
 
-        // --- enemies ---
+        // --- shooting ---
+        if fire_pressed && self.ammo > 0 {
+            self.ammo -= 1;
+            let p = &self.player;
+            let dir = if p.facing == Facing::Right { 1.0 } else { -1.0 };
+            let sx = if dir > 0.0 { p.x + p.w } else { p.x - 8.0 };
+            self.shots.push(Shot { x: sx, y: p.y + 6.0, vx: dir * SHOT_SPEED, w: 8.0, h: 4.0, life: 110 });
+            events.fired = true;
+        }
+
+        // --- enemies and shots ---
         step_actors(&mut self.actors, level, info);
+        step_shots(&mut self.shots, &mut self.actors, level, info, &mut events);
+        self.actors.retain(|a| a.alive);
 
         // --- interactions ---
         self.scan_tiles(level, info, &mut events);
+        for item in events.picked_up.iter().take(events.picked_count).flatten() {
+            if item.1 == 15 {
+                self.ammo += 5; // raygun
+            }
+        }
         let pb = (self.player.x, self.player.y, self.player.w, self.player.h);
         for a in &self.actors {
             if overlap(pb.0, pb.1, pb.2, pb.3, a.x, a.y, a.w, a.h) {
@@ -347,6 +392,42 @@ fn step_actors(actors: &mut [Actor], level: &Level, info: &[TileInfo]) {
         a.on_ground = move_y(a.x, &mut a.y, &mut a.vy, a.w, a.h, dy, level, info);
         a.anim = a.anim.wrapping_add(1);
     }
+}
+
+/// Advance shots: travel horizontally, expire with age, vanish on a solid tile,
+/// and kill the first enemy they overlap.
+fn step_shots(shots: &mut Vec<Shot>, actors: &mut [Actor], level: &Level, info: &[TileInfo], events: &mut StepEvents) {
+    let mut kept = Vec::with_capacity(shots.len());
+    for mut shot in shots.drain(..) {
+        shot.x += shot.vx;
+        if shot.life == 0 {
+            continue;
+        }
+        shot.life -= 1;
+
+        let cx = ((shot.x + shot.w / 2.0) / T).floor() as i32;
+        let cy = ((shot.y + shot.h / 2.0) / T).floor() as i32;
+        let into = if shot.vx > 0.0 { Edge::Left } else { Edge::Right };
+        if edge_solid(level, info, cx, cy, into) {
+            events.hit_wall = true;
+            continue;
+        }
+
+        let mut hit = false;
+        for a in actors.iter_mut() {
+            if a.alive && overlap(shot.x, shot.y, shot.w, shot.h, a.x, a.y, a.w, a.h) {
+                a.alive = false;
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            events.hit_enemy = true;
+            continue;
+        }
+        kept.push(shot);
+    }
+    *shots = kept;
 }
 
 fn flip(f: Facing) -> Facing {
@@ -590,6 +671,28 @@ mod tests {
         }
         assert!(died);
         assert_eq!((world.player.x, world.player.y), spawn); // respawned
+    }
+
+    #[test]
+    fn shot_kills_enemy() {
+        let level = make_level(|_, objects, width| {
+            objects[5 * width + 6] = 1; // a Yorp just right of Keen
+        });
+        let i = info();
+        let mut world = World::new(&level, &graphics());
+        assert_eq!(world.actors().len(), 1);
+        for _ in 0..20 {
+            world.step(0, &level, &i); // settle onto the floor
+        }
+        // Fire once (rising edge), facing right; the shot may already connect.
+        let mut killed = world.step(input::FIRE, &level, &i).hit_enemy;
+        for _ in 0..20 {
+            if world.step(0, &level, &i).hit_enemy {
+                killed = true;
+            }
+        }
+        assert!(killed, "the shot should hit the enemy");
+        assert!(world.actors().is_empty(), "the enemy should be removed");
     }
 
     #[test]

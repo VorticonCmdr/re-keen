@@ -55,6 +55,11 @@ impl WebGame {
         self.game.exit_reached()
     }
 
+    /// Remaining raygun ammo.
+    pub fn ammo(&self) -> u32 {
+        self.game.ammo()
+    }
+
     /// Debug: player world x/y and camera x/y, as [px, py, camx, camy].
     pub fn debug_state(&self) -> Vec<f32> {
         self.game.debug_state()

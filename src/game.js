@@ -90,7 +90,7 @@ async function main() {
       const done = game.exit_reached();
       status.textContent = done
         ? `Exit reached! Score ${game.score()}.`
-        : `LEVEL01 · Score ${game.score()} — ← → move, Space jumps.`;
+        : `LEVEL01 · Score ${game.score()} · Ammo ${game.ammo()} — ← → move, Space jumps, Ctrl fires.`;
     }
     requestAnimationFrame(loop);
   };

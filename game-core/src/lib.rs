@@ -205,6 +205,14 @@ impl Game {
         if events.jumped {
             self.play_sound("KEENJUMPSND");
         }
+        if events.fired {
+            self.play_sound("KEENFIRESND");
+        }
+        if events.hit_enemy {
+            self.play_sound("YORPBOPSND");
+        } else if events.hit_wall {
+            self.play_sound("SHOTHIT");
+        }
         if events.reached_exit {
             self.exit_reached = true;
             self.play_sound("LVLDONESND");
@@ -297,6 +305,11 @@ impl Game {
                 let (sx, sy) = world.sprite_pos();
                 blit_sprite(fb, sprite, sx as i32 - cam_x, sy as i32 - cam_y);
             }
+            if let Some(sprite) = graphics.sprite("KEENSHOT") {
+                for shot in world.shots() {
+                    blit_sprite(fb, sprite, shot.x as i32 - 4 - cam_x, shot.y as i32 - 2 - cam_y);
+                }
+            }
         }
     }
 
@@ -314,6 +327,11 @@ impl Game {
     /// Whether the player has reached the level exit.
     pub fn exit_reached(&self) -> bool {
         self.exit_reached
+    }
+
+    /// Remaining raygun ammo.
+    pub fn ammo(&self) -> u32 {
+        self.world.as_ref().map(|w| w.ammo()).unwrap_or(0)
     }
 
     /// Debug: [player_x, player_y, camera_x, camera_y].
