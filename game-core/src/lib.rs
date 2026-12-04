@@ -14,7 +14,10 @@
 pub mod formats;
 pub mod world;
 
-use formats::{find_tile_info, read_graphics, read_level, unpack_pklite, Graphics, Level, TileInfo};
+use formats::{
+    find_tile_info, read_graphics, read_level, read_sounds, unpack_pklite, Graphics, Level, Sound,
+    TileInfo,
+};
 use std::collections::HashMap;
 use world::World;
 
@@ -68,6 +71,12 @@ pub struct Game {
     /// Running score and whether the level exit was reached.
     score: u32,
     exit_reached: bool,
+    /// PC-speaker effects and the one currently playing.
+    sounds: Vec<Sound>,
+    active_sound: Option<usize>,
+    active_priority: u8,
+    snd_samples: u64,
+    snd_phase: f32,
     /// Camera position in pixels (top-left of the viewport within the map).
     camera_x: i32,
     camera_y: i32,
@@ -98,6 +107,11 @@ impl Game {
             world: None,
             score: 0,
             exit_reached: false,
+            sounds: Vec::new(),
+            active_sound: None,
+            active_priority: 0,
+            snd_samples: 0,
+            snd_phase: 0.0,
             camera_x: 0,
             camera_y: 0,
             mode: Mode::Boot,
@@ -139,10 +153,20 @@ impl Game {
 
         let world = World::new(&level, &graphics);
 
+        // Sound effects are optional: without SOUNDS.CK1 the game is silent.
+        let sounds = self
+            .file("SOUNDS.CK1")
+            .ok()
+            .and_then(|b| read_sounds(b).ok())
+            .unwrap_or_default();
+
         self.graphics = Some(graphics);
         self.level = Some(level);
         self.tileinfo = tileinfo;
         self.world = Some(world);
+        self.sounds = sounds;
+        self.active_sound = None;
+        self.active_priority = 0;
         self.score = 0;
         self.exit_reached = false;
         self.mode = Mode::Playing;
@@ -164,15 +188,32 @@ impl Game {
         }
     }
 
-    /// Step gameplay and apply what the player touched to the level/score.
+    /// Step gameplay and apply what the player touched to the level/score/sound.
     fn step_world(&mut self, input: u32) {
-        let (Some(world), Some(level)) = (self.world.as_mut(), self.level.as_mut()) else { return };
-        let events = world.step(input, level, &self.tileinfo);
+        let events;
+        {
+            let (Some(world), Some(level)) = (self.world.as_mut(), self.level.as_mut()) else {
+                return;
+            };
+            events = world.step(input, level, &self.tileinfo);
+            // Remove collected tiles while we hold the level.
+            for item in events.picked_up.iter().take(events.picked_count).flatten() {
+                level.tiles[item.0] = 0;
+            }
+        }
+
+        if events.jumped {
+            self.play_sound("KEENJUMPSND");
+        }
         if events.reached_exit {
             self.exit_reached = true;
+            self.play_sound("LVLDONESND");
+        }
+        if events.died {
+            self.play_sound("KEENDIESND");
         }
         for item in events.picked_up.iter().take(events.picked_count).flatten() {
-            let (cell, behaviour) = *item;
+            let behaviour = item.1;
             self.score += match behaviour {
                 6 => 500,
                 7 => 100,
@@ -181,7 +222,24 @@ impl Game {
                 10 => 5000,
                 _ => 0, // inventory items and keys: collected, no points
             };
-            level.tiles[cell] = 0; // remove the collected tile
+            self.play_sound(match behaviour {
+                6..=10 => "GOTBONUSSND",
+                18..=21 => "GETCARDSND",
+                _ => "GOTITEMSND",
+            });
+        }
+    }
+
+    /// Start a named PC-speaker effect, unless a higher-priority one is playing.
+    fn play_sound(&mut self, name: &str) {
+        if let Some(idx) = self.sounds.iter().position(|s| s.name == name) {
+            let priority = self.sounds[idx].priority;
+            if self.active_sound.is_none() || priority >= self.active_priority {
+                self.active_sound = Some(idx);
+                self.active_priority = priority;
+                self.snd_samples = 0;
+                self.snd_phase = 0.0;
+            }
         }
     }
 
@@ -268,19 +326,53 @@ impl Game {
         vec![px, py, self.camera_x as f32, self.camera_y as f32]
     }
 
-    /// Fill `out` with the next mono audio samples at `sample_rate` Hz. Phase is
-    /// preserved across calls so consecutive blocks join without clicks.
-    ///
-    /// Step 1: a steady square wave, in keeping with PC-speaker output.
+    /// Fill `out` with the next mono audio samples at `sample_rate` Hz. In the
+    /// boot screen this is a steady test tone; in play it synthesizes the
+    /// currently-triggered PC-speaker effect (or silence between effects).
     pub fn fill_audio(&mut self, out: &mut [f32], sample_rate: u32) {
-        let freq = 440.0_f32;
-        let step = freq / sample_rate.max(1) as f32;
-        for sample in out.iter_mut() {
-            *sample = if self.audio_phase < 0.5 { 0.15 } else { -0.15 };
-            self.audio_phase += step;
-            if self.audio_phase >= 1.0 {
-                self.audio_phase -= 1.0;
+        match self.mode {
+            Mode::Boot => {
+                let step = 440.0_f32 / sample_rate.max(1) as f32;
+                for sample in out.iter_mut() {
+                    *sample = if self.audio_phase < 0.5 { 0.15 } else { -0.15 };
+                    self.audio_phase += step;
+                    if self.audio_phase >= 1.0 {
+                        self.audio_phase -= 1.0;
+                    }
+                }
             }
+            Mode::Playing => self.fill_sfx(out, sample_rate),
+        }
+    }
+
+    /// Synthesize the active PC-speaker effect: each frequency divisor is held
+    /// for 1/`rate` s and turned into a square wave (1193181/divisor Hz), 0 is
+    /// silence. Matches the viewer's `soundSamples`.
+    fn fill_sfx(&mut self, out: &mut [f32], sample_rate: u32) {
+        let Game { sounds, active_sound, active_priority, snd_samples, snd_phase, .. } = self;
+        let sr = sample_rate.max(1);
+        for sample in out.iter_mut() {
+            let Some(idx) = *active_sound else {
+                *sample = 0.0;
+                continue;
+            };
+            let sound = &sounds[idx];
+            let di = (*snd_samples * sound.rate as u64 / sr as u64) as usize;
+            if di >= sound.divisors.len() {
+                *active_sound = None;
+                *active_priority = 0;
+                *sample = 0.0;
+                continue;
+            }
+            let divisor = sound.divisors[di];
+            if divisor == 0 {
+                *snd_phase = 0.0;
+                *sample = 0.0;
+            } else {
+                *snd_phase = (*snd_phase + 1_193_181.0 / divisor as f32 / sr as f32) % 1.0;
+                *sample = if *snd_phase < 0.5 { 0.2 } else { -0.2 };
+            }
+            *snd_samples += 1;
         }
     }
 

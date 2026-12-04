@@ -117,6 +117,7 @@ pub struct StepEvents {
     pub picked_count: usize,
     pub reached_exit: bool,
     pub died: bool,
+    pub jumped: bool,
 }
 
 /// The gameplay state for one level.
@@ -224,6 +225,7 @@ impl World {
         if jump_pressed && p.on_ground {
             p.vy = JUMP_VELOCITY;
             p.on_ground = false;
+            events.jumped = true;
         }
         p.vy = (p.vy + GRAVITY).min(MAX_FALL);
         let dx = p.vx;

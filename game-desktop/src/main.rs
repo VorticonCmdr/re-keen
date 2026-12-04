@@ -107,6 +107,12 @@ fn load_files(game: &mut Game, dir: &Path) -> std::io::Result<()> {
         let bytes = std::fs::read(path)?;
         game.load_file(name, &bytes);
     }
+    // Sound effects are optional.
+    if let Ok(path) = find_case_insensitive(dir, "SOUNDS.CK1") {
+        if let Ok(bytes) = std::fs::read(path) {
+            game.load_file("SOUNDS.CK1", &bytes);
+        }
+    }
     Ok(())
 }
 

@@ -129,7 +129,7 @@ async function loadLevel(game) {
     throw new Error('local files unavailable');
   }
   const names = await listing.json();
-  for (const want of ['EGAHEAD.CK1', 'EGALATCH.CK1', 'EGASPRIT.CK1', 'KEEN1.EXE', 'LEVEL01.CK1']) {
+  for (const want of ['EGAHEAD.CK1', 'EGALATCH.CK1', 'EGASPRIT.CK1', 'KEEN1.EXE', 'SOUNDS.CK1', 'LEVEL01.CK1']) {
     const actual = names.find((n) => n.toUpperCase() === want);
     if (!actual) throw new Error(`missing ${want}`);
     const res = await fetch(`${base}__local_game/${encodeURIComponent(actual)}`);

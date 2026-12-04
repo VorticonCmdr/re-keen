@@ -542,6 +542,68 @@ pub fn read_graphics(ega_head: &[u8], ega_latch: &[u8], ega_sprit: &[u8]) -> Dec
 }
 
 // ---------------------------------------------------------------------------
+// PC-speaker sounds
+// ---------------------------------------------------------------------------
+
+/// One PC-speaker effect: a list of frequency divisors updated at `rate` Hz.
+/// A divisor of 0 is silence; otherwise the tone frequency is 1193181/divisor.
+#[derive(Debug, Clone)]
+pub struct Sound {
+    pub id: usize,
+    pub name: String,
+    pub priority: u8,
+    pub rate: u32,
+    pub divisors: Vec<u16>,
+}
+
+/// Parse the PC-speaker archive (SOUNDS.CK1), ported from the viewer's
+/// `readSounds`. The directory length is derived from its first data pointer.
+pub fn read_sounds(bytes: &[u8]) -> DecodeResult<Vec<Sound>> {
+    let signature = ascii(&bytes[0..bytes.len().min(4)]);
+    if bytes.len() < 32 || !matches!(signature.as_str(), "SND" | "SPK" | "SSE") {
+        return err("Invalid PC speaker archive");
+    }
+    let first_offset = u16le(bytes, 16) as usize;
+    if !(first_offset >= 32 && first_offset % 16 == 0 && first_offset <= bytes.len()) {
+        return err("Invalid sound directory");
+    }
+    let count = first_offset / 16 - 1;
+    let mut sounds = Vec::with_capacity(count);
+    for id in 0..count {
+        let entry = (id + 1) * 16;
+        let offset = u16le(bytes, entry) as usize;
+        if !(offset >= first_offset && offset < bytes.len()) {
+            return err("Invalid sound offset");
+        }
+        let mut divisors = Vec::new();
+        let mut at = offset;
+        loop {
+            if at + 2 > bytes.len() {
+                break; // ran off the end without a terminator
+            }
+            let divisor = u16le(bytes, at);
+            if divisor == 0xFFFF {
+                break; // `at` points at the terminator
+            }
+            divisors.push(divisor);
+            at += 2;
+        }
+        if at + 2 > bytes.len() {
+            return err("Sound is missing its terminator");
+        }
+        let name = ascii(&bytes[entry + 4..entry + 16]);
+        sounds.push(Sound {
+            id: id + 1,
+            name: if name.is_empty() { format!("Sound {}", id + 1) } else { name },
+            priority: bytes[entry + 2],
+            rate: 140,
+            divisors,
+        });
+    }
+    Ok(sounds)
+}
+
+// ---------------------------------------------------------------------------
 // Tile info (collision + behaviour), located inside the unpacked executable
 // ---------------------------------------------------------------------------
 
@@ -1079,5 +1141,20 @@ mod tests {
         assert_eq!(info.iter().position(|t| t.behaviour == 17), Some(159)); // exit
         let solid = info[34];
         assert_eq!((solid.top, solid.right, solid.bottom, solid.left), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn golden_sounds() {
+        let Some(bytes) = game_file("SOUNDS.CK1") else {
+            eprintln!("skipping golden_sounds: game/ not present");
+            return;
+        };
+        let sounds = read_sounds(&bytes).unwrap();
+        assert_eq!(sounds.len(), 63);
+        let by = |n: &str| sounds.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(by("KEENJUMPSND").divisors.len(), 21);
+        assert_eq!(by("KEENDIESND").divisors.len(), 222);
+        assert_eq!(by("GOTBONUSSND").divisors.len(), 38);
+        assert_eq!(by("LVLDONESND").divisors.len(), 241);
     }
 }
