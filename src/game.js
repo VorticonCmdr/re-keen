@@ -23,6 +23,7 @@ const KEYS = {
   ArrowDown: 1 << 3,
   Space: 1 << 4,
   ControlLeft: 1 << 5,
+  Enter: 1 << 6,        // status screen
 };
 
 async function main() {
@@ -114,8 +115,10 @@ async function main() {
         status.textContent = 'Press Space to continue.';
       } else if (game.on_menu()) {
         status.textContent = 'Main menu — ↑/↓ choose, Space selects (New Game · Story · Help).';
-      } else if (game.on_difficulty()) {
-        status.textContent = `Select difficulty: ${game.difficulty()} — ↑/↓ choose, Space starts.`;
+      } else if (game.on_status()) {
+        status.textContent = 'Status — press any key to continue.';
+      } else if (game.on_keens_left()) {
+        status.textContent = 'Keens left — press any key.';
       } else if (game.on_story()) {
         status.textContent = 'Story — press Space to return to the menu.';
       } else if (game.on_help()) {
@@ -125,11 +128,11 @@ async function main() {
       } else if (game.game_over()) {
         status.textContent = `Game over · Score ${game.score()} — press Enter to play again.`;
       } else if (game.on_map()) {
-        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · ${game.lives()} lives · Score ${game.score()} — ← ↑ → ↓ walk, ↑/Space enters, S/L save/load.`;
+        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · ${game.lives()} lives · Score ${game.score()} — ← ↑ → ↓ walk, Space/Ctrl enters, Enter status, S/L save/load.`;
       } else {
         const n = String(game.current_level()).padStart(2, '0');
         const pogo = game.has_pogo() ? (game.pogo_active() ? ' · POGO' : ' · pogo (↓+Space)') : '';
-        status.textContent = `LEVEL${n} · ${game.lives()} lives · Parts ${game.parts()}/4 · Score ${game.score()} · Ammo ${game.ammo()}${pogo} — ← → move, Space jumps, Ctrl fires.`;
+        status.textContent = `LEVEL${n} · ${game.lives()} lives · Parts ${game.parts()}/4 · Score ${game.score()} · Ammo ${game.ammo()}${pogo} — ← → move, Space jumps, Ctrl fires, Enter status.`;
       }
     }
     requestAnimationFrame(loop);

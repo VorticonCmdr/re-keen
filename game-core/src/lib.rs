@@ -12,6 +12,7 @@
 //! level ([`world`]).
 
 pub mod formats;
+pub mod ui;
 pub mod world;
 
 use formats::{
@@ -30,9 +31,15 @@ pub const HEIGHT: usize = 200;
 /// Pixels in one indexed framebuffer.
 pub const FRAME: usize = WIDTH * HEIGHT;
 
-/// Lives Keen starts the game with. (Approximate; the original's exact value
-/// lives in KEEN1.EXE and can be reverse-engineered later.)
+/// Lives Keen starts with. The game goes on while lives >= 0, so this is the
+/// number of extra tries (KEEN1.EXE new-game setup).
 const START_LIVES: i32 = 4;
+/// Raygun charges at the start of a game.
+const START_AMMO: u32 = 0;
+/// An extra life every this many points.
+const EXTRA_LIFE_EVERY: u32 = 20000;
+/// Points for each ship part.
+const PART_POINTS: u32 = 10000;
 
 /// The 16-colour EGA palette (RGB), identical to the asset viewer's `EGA_PALETTE`.
 pub const EGA_PALETTE: [[u8; 3]; 16] = [
@@ -50,6 +57,8 @@ pub mod input {
     pub const DOWN: u32 = 1 << 3;
     pub const JUMP: u32 = 1 << 4;
     pub const FIRE: u32 = 1 << 5;
+    /// Open the status screen (Space in the original layout).
+    pub const STATUS: u32 = 1 << 6;
 }
 
 /// What the core is currently doing.
@@ -60,14 +69,17 @@ enum Mode {
     Title,
     /// The main menu (New Game / Story / Help); Up/Down choose, Space selects.
     Menu,
-    /// The difficulty select; Up/Down choose, Space/Jump confirms.
-    Difficulty,
     /// The story screen; any key returns to the menu.
     Story,
     /// The help/controls screen; any key returns to the menu.
     Help,
     /// A level is loaded; renders the scrolling tile map.
     Playing,
+    /// The status screen over the paused game; any key closes it.
+    Status,
+    /// The "Keens Left" window over the map (at game start and after each
+    /// death): closes after a moment or on a key, then waits for release.
+    KeensLeft { timer: u32, released: bool },
 }
 
 /// The rows of the main menu, in display order.
@@ -85,37 +97,6 @@ impl MenuItem {
             MenuItem::NewGame => "NEW GAME",
             MenuItem::Story => "STORY",
             MenuItem::Help => "HELP",
-        }
-    }
-}
-
-/// The three skill levels offered on the menu, after the original. The level
-/// geometry is identical; difficulty sets how many lives Keen starts with.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Difficulty {
-    Easy,
-    Normal,
-    Hard,
-}
-
-impl Difficulty {
-    /// The three menu options, in display order.
-    const ALL: [Difficulty; 3] = [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard];
-
-    fn label(self) -> &'static str {
-        match self {
-            Difficulty::Easy => "EASY",
-            Difficulty::Normal => "NORMAL",
-            Difficulty::Hard => "HARD",
-        }
-    }
-
-    /// Starting lives: an easier game grants more second chances.
-    fn starting_lives(self) -> i32 {
-        match self {
-            Difficulty::Easy => 5,
-            Difficulty::Normal => 4,
-            Difficulty::Hard => 3,
         }
     }
 }
@@ -142,8 +123,9 @@ pub struct Game {
     current_level: u8,
     levels_done: [bool; 17],
     carry_ammo: u32,
-    /// Inventory carried through the whole game: the four ship parts (joystick,
-    /// battery, vacuum, whiskey), raygun, pogo, and the four keycards.
+    /// Inventory carried through the whole game: the four ship parts indexed by
+    /// pickup behaviour - 11 (battery), 12 (whiskey), 13 (vacuum), 14
+    /// (joystick) - plus raygun, pogo, and the four keycards.
     parts: [bool; 4],
     has_raygun: bool,
     has_pogo: bool,
@@ -162,12 +144,14 @@ pub struct Game {
     camera_x: i32,
     camera_y: i32,
     mode: Mode,
-    /// Chosen skill level (set from the menu).
-    difficulty: Difficulty,
     /// Highlighted row on the main menu (0..=2).
     menu_index: usize,
-    /// Highlighted row on the difficulty select (0..=2).
-    diff_index: usize,
+    /// Score at which the next extra life is awarded.
+    next_extra: u32,
+    /// Keen's map position and the map camera, kept while he is in a level.
+    map_return: Option<(f32, f32, i32, i32)>,
+    /// Ticks the status screen has been open (its opening animation).
+    status_ticks: u32,
     /// Indexed framebuffer; each byte is a 0..=15 index into [`EGA_PALETTE`].
     framebuffer: Box<[u8; FRAME]>,
     /// Fixed-timestep counter; drives the step-1 animation.
@@ -197,7 +181,7 @@ impl Game {
             on_map: false,
             current_level: 0,
             levels_done: [false; 17],
-            carry_ammo: 5,
+            carry_ammo: START_AMMO,
             parts: [false; 4],
             has_raygun: false,
             has_pogo: false,
@@ -213,9 +197,10 @@ impl Game {
             camera_x: 0,
             camera_y: 0,
             mode: Mode::Boot,
-            difficulty: Difficulty::Normal,
             menu_index: 0, // default highlight on NEW GAME
-            diff_index: 1, // default highlight on NORMAL
+            next_extra: EXTRA_LIFE_EVERY,
+            map_return: None,
+            status_ticks: 0,
 
             framebuffer: Box::new([0u8; FRAME]),
             tick: 0,
@@ -283,27 +268,39 @@ impl Game {
         self.score = 0;
         self.exit_reached = false;
         self.levels_done = [false; 17];
-        self.carry_ammo = 5;
+        self.carry_ammo = START_AMMO;
         self.parts = [false; 4];
         self.has_raygun = false;
         self.has_pogo = false;
         self.keys = [false; 4];
         self.won = false;
-        self.lives = self.difficulty.starting_lives();
+        self.lives = START_LIVES;
+        self.next_extra = EXTRA_LIFE_EVERY;
+        self.map_return = None;
         self.game_over = false;
         self.mode = Mode::Playing;
 
         if self.open_map().is_err() {
             self.enter_level(1)?;
+        } else {
+            self.show_keens_left();
         }
         Ok(())
     }
 
     /// Load the overworld map (LEVEL80) and stand Keen on it.
     fn open_map(&mut self) -> Result<(), String> {
-        let level = read_level(self.file("LEVEL80.CK1")?).map_err(|e| e.to_string())?;
+        let mut level = read_level(self.file("LEVEL80.CK1")?).map_err(|e| e.to_string())?;
+        mark_done_levels(&mut level, &self.levels_done);
         let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
-        let world = World::new_map(&level, graphics);
+        let mut world = World::new_map(&level, graphics);
+        // Keen stays where he entered the last level from, and so does the camera.
+        if let Some((x, y, cx, cy)) = self.map_return {
+            world.player.x = x;
+            world.player.y = y;
+            self.camera_x = cx;
+            self.camera_y = cy;
+        }
         self.level = Some(level);
         self.world = Some(world);
         self.on_map = true;
@@ -316,6 +313,11 @@ impl Game {
         let name = format!("LEVEL{n:02}.CK1");
         let level = read_level(self.file(&name)?).map_err(|e| e.to_string())?;
         let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
+        if self.on_map {
+            if let Some(w) = self.world.as_ref() {
+                self.map_return = Some((w.player.x, w.player.y, self.camera_x, self.camera_y));
+            }
+        }
         let mut world = World::new(&level, graphics);
         world.set_ammo(self.carry_ammo);
         if self.has_pogo {
@@ -330,7 +332,8 @@ impl Game {
     }
 
     /// Finish the current level: carry ammo out, mark it done, and return to the
-    /// map. When every level is done the whole game is complete.
+    /// map. Leaving a level alive with all four ship parts wins the game (the
+    /// original starts its finale here); finishing every level does not.
     fn return_to_map(&mut self) {
         if let Some(w) = self.world.as_ref() {
             self.carry_ammo = w.ammo();
@@ -339,9 +342,56 @@ impl Game {
         if (1..self.levels_done.len()).contains(&n) {
             self.levels_done[n] = true;
         }
+        self.keys = [false; 4];
         let _ = self.open_map();
-        if self.levels_done[1..=16].iter().all(|&d| d) {
+        if self.parts.iter().all(|&p| p) {
+            self.won = true;
             self.exit_reached = true;
+        }
+    }
+
+    /// Keen died in a level: lose a life and go back to the map, where he
+    /// entered from. The ship part found in that level is lost again and the
+    /// keycards are cleared. Below zero lives the game is over.
+    fn die_to_map(&mut self) {
+        if let Some(w) = self.world.as_ref() {
+            self.carry_ammo = w.ammo();
+        }
+        // Levels 3, 4, 8 and 16 hold the parts (pickup behaviours 12, 11, 13, 14).
+        let part = match self.current_level {
+            3 => Some(1),
+            4 => Some(0),
+            8 => Some(2),
+            16 => Some(3),
+            _ => None,
+        };
+        if let Some(i) = part {
+            self.parts[i] = false;
+        }
+        self.keys = [false; 4];
+        self.lives -= 1;
+        if self.lives < 0 {
+            self.game_over = true;
+            return;
+        }
+        if self.open_map().is_ok() {
+            self.show_keens_left();
+        }
+    }
+
+    /// Open the "Keens Left" window over the map.
+    fn show_keens_left(&mut self) {
+        self.mode = Mode::KeensLeft { timer: 0, released: false };
+        self.play_sound("keensleft");
+    }
+
+    /// Add points, awarding an extra life at every 20000.
+    fn add_score(&mut self, points: u32) {
+        self.score += points;
+        while self.score >= self.next_extra {
+            self.next_extra += EXTRA_LIFE_EVERY;
+            self.lives += 1;
+            self.play_sound("EXTRAMANSND");
         }
     }
 
@@ -372,30 +422,13 @@ impl Game {
                 if rising(input::JUMP) || rising(input::FIRE) {
                     match MenuItem::ALL[self.menu_index] {
                         MenuItem::NewGame => {
-                            self.diff_index = self.difficulty as usize;
-                            self.mode = Mode::Difficulty;
+                            let _ = self.begin();
                         }
                         MenuItem::Story => self.mode = Mode::Story,
                         MenuItem::Help => self.mode = Mode::Help,
                     }
                 } else {
                     self.draw_menu();
-                }
-            }
-            Mode::Difficulty => {
-                let rising = |bit: u32| (input & bit != 0) && (prev & bit == 0);
-                let n = Difficulty::ALL.len();
-                if rising(input::UP) {
-                    self.diff_index = (self.diff_index + n - 1) % n;
-                }
-                if rising(input::DOWN) {
-                    self.diff_index = (self.diff_index + 1) % n;
-                }
-                if rising(input::JUMP) || rising(input::FIRE) {
-                    self.difficulty = Difficulty::ALL[self.diff_index];
-                    let _ = self.begin();
-                } else {
-                    self.draw_difficulty();
                 }
             }
             Mode::Story | Mode::Help => {
@@ -408,7 +441,35 @@ impl Game {
                     self.draw_help();
                 }
             }
+            Mode::Status => {
+                self.status_ticks += 1;
+                self.render_level();
+                self.draw_status();
+                let pressed = input & !prev;
+                if self.status_ticks > 1 && pressed != 0 {
+                    self.mode = Mode::Playing;
+                }
+            }
+            Mode::KeensLeft { timer, released } => {
+                self.render_level();
+                self.draw_keens_left(timer);
+                // The original waits up to 60 retraces (about 0.86 s) or a key,
+                // then for every key to be released.
+                let pressed = input & !prev != 0;
+                let done = released || timer >= 51 || pressed;
+                self.mode = if done && input == 0 {
+                    Mode::Playing
+                } else {
+                    Mode::KeensLeft { timer: timer + 1, released: done }
+                };
+            }
             Mode::Playing => {
+                if (input & input::STATUS != 0) && (prev & input::STATUS == 0) && !self.game_over {
+                    self.status_ticks = 0;
+                    self.mode = Mode::Status;
+                    self.render_level();
+                    return;
+                }
                 // At game over the world freezes until the shell restarts it.
                 if !self.game_over {
                     self.step_world(input);
@@ -461,25 +522,23 @@ impl Game {
             self.play_sound("KEENDIESND"); // at the start of the death leap
         }
         if events.died {
-            // Fired when the death leap finishes: now the life is lost.
-            self.lives -= 1;
-            if self.lives <= 0 {
-                self.lives = 0;
-                self.game_over = true;
-            }
+            // Fired when the death sequence finishes: lose a life, back to the map.
+            self.die_to_map();
+            return;
         }
 
         // Apply pickups to score and inventory while still in the level.
         for item in events.picked_up.iter().take(events.picked_count).flatten() {
             let behaviour = item.1;
-            self.score += match behaviour {
+            self.add_score(match behaviour {
                 6 => 500,
                 7 => 100,
                 8 => 200,
                 9 => 1000,
                 10 => 5000,
+                11..=14 => PART_POINTS,
                 _ => 0,
-            };
+            });
             match behaviour {
                 11..=14 => self.parts[(behaviour - 11) as usize] = true, // ship parts
                 15 => self.has_raygun = true, // ammo is added in World
@@ -498,10 +557,6 @@ impl Game {
                 18..=21 => "GETCARDSND",
                 _ => "GOTITEMSND",
             });
-        }
-        // Collecting all four ship parts wins the game.
-        if self.parts.iter().all(|&p| p) {
-            self.won = true;
         }
 
         // Screen transitions happen after pickups are banked.
@@ -646,9 +701,14 @@ impl Game {
         matches!(self.mode, Mode::Menu)
     }
 
-    /// Whether the difficulty select is showing.
-    pub fn on_difficulty(&self) -> bool {
-        matches!(self.mode, Mode::Difficulty)
+    /// Whether the status screen is showing.
+    pub fn on_status(&self) -> bool {
+        matches!(self.mode, Mode::Status)
+    }
+
+    /// Whether the "Keens Left" window is showing.
+    pub fn on_keens_left(&self) -> bool {
+        matches!(self.mode, Mode::KeensLeft { .. })
     }
 
     /// Whether the story screen is showing.
@@ -659,16 +719,6 @@ impl Game {
     /// Whether the help screen is showing.
     pub fn on_help(&self) -> bool {
         matches!(self.mode, Mode::Help)
-    }
-
-    /// The highlighted/chosen difficulty label ("EASY"/"NORMAL"/"HARD").
-    pub fn difficulty(&self) -> &'static str {
-        let shown = if self.on_difficulty() {
-            Difficulty::ALL[self.diff_index]
-        } else {
-            self.difficulty
-        };
-        shown.label()
     }
 
     /// The level currently being played (1..=16), or 0 on the map.
@@ -736,12 +786,14 @@ impl Game {
         let flag = |x: bool| if x { 1u16 } else { 0 };
 
         let mut b = vec![0u8; 92];
-        // Possession: battery, vacuum, joystick, pogo, whiskey, then four keys.
-        p16(&mut b, 0, flag(self.parts[1]));
+        // A dump of KEEN1.EXE's globals from DS:a8fa: the parts from pickup
+        // behaviours 11, 13 and 14, the pogo, the part from behaviour 12, then
+        // the four keycards.
+        p16(&mut b, 0, flag(self.parts[0]));
         p16(&mut b, 2, flag(self.parts[2]));
-        p16(&mut b, 4, flag(self.parts[0]));
+        p16(&mut b, 4, flag(self.parts[3]));
         p16(&mut b, 6, flag(self.has_pogo));
-        p16(&mut b, 8, flag(self.parts[3]));
+        p16(&mut b, 8, flag(self.parts[1]));
         for k in 0..4 {
             p16(&mut b, 10 + k * 2, flag(self.keys[k]));
         }
@@ -783,11 +835,11 @@ impl Game {
             i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
         }
 
-        self.parts[1] = r16(bytes, 0) != 0;
+        self.parts[0] = r16(bytes, 0) != 0;
         self.parts[2] = r16(bytes, 2) != 0;
-        self.parts[0] = r16(bytes, 4) != 0;
+        self.parts[3] = r16(bytes, 4) != 0;
         self.has_pogo = r16(bytes, 6) != 0;
-        self.parts[3] = r16(bytes, 8) != 0;
+        self.parts[1] = r16(bytes, 8) != 0;
         for k in 0..4 {
             self.keys[k] = r16(bytes, 10 + k * 2) != 0;
         }
@@ -798,10 +850,12 @@ impl Game {
         self.carry_ammo = r16(bytes, 52) as u32;
         self.score = ri32(bytes, 54) as u32;
         self.has_raygun = false; // not represented in the format
-        self.won = self.parts.iter().all(|&p| p);
-        self.game_over = self.lives <= 0;
-        self.exit_reached = self.levels_done[1..=16].iter().all(|&d| d);
+        self.next_extra = (self.score / EXTRA_LIFE_EVERY + 1) * EXTRA_LIFE_EVERY;
+        self.won = false;
+        self.game_over = self.lives < 0;
+        self.exit_reached = false;
         self.mode = Mode::Playing;
+        self.map_return = None;
 
         // Resume on the map at the saved position.
         self.open_map()?;
@@ -853,8 +907,8 @@ impl Game {
                 }
             }
             // Silence on every non-playing screen.
-            Mode::Title | Mode::Menu | Mode::Difficulty | Mode::Story | Mode::Help => out.fill(0.0),
-            Mode::Playing => self.fill_sfx(out, sample_rate),
+            Mode::Title | Mode::Menu | Mode::Story | Mode::Help => out.fill(0.0),
+            Mode::Playing | Mode::Status | Mode::KeensLeft { .. } => self.fill_sfx(out, sample_rate),
         }
     }
 
@@ -893,6 +947,81 @@ impl Game {
     /// counter stripe, and a box that both moves with `tick` and nudges with
     /// input, so the whole host/core loop is visibly alive.
     /// Render the title screen using the real Keen font.
+    /// A canvas over the framebuffer for window overlays, shifted by the fine
+    /// x scroll the way the original's in-game windows are.
+    fn canvas(&mut self) -> Option<ui::Canvas<'_>> {
+        let g = self.graphics.as_ref()?;
+        Some(ui::Canvas { fb: &mut self.framebuffer[..], g, shift: self.camera_x.rem_euclid(16) })
+    }
+
+    /// The status screen (`FUN_0e5a`): score, next extra life, lives, ship
+    /// parts, raygun charges, pogo and keycards, in a zoom-opening window.
+    fn draw_status(&mut self) {
+        let step = self.status_ticks as usize;
+        let (score, next, lives, parts) = (self.score, self.next_extra, self.lives, self.parts);
+        let (pogo, keys, ammo) = (self.has_pogo, self.keys, self.ammo());
+        let Some(mut c) = self.canvas() else { return };
+        if !c.zoom_frame(28, 13, step) {
+            return;
+        }
+        let g = c.g;
+        let grey = 0xa0;
+        c.text(10, 6, "    SCORE     EXTRA KEEN AT ", true);
+        c.number_right(19, 7, score as i64);
+        c.glyph(22, 7, grey);
+        c.number_right(35, 7, next as i64);
+        c.text(10, 8, "    KEENS       SHIP PARTS  ", true);
+        for row in 9..=11 {
+            c.glyph(24, row, grey);
+        }
+        if let Some(keen) = g.sprites.first() {
+            for i in 0..lives.clamp(0, 6) {
+                c.sprite(keen, 11 + 2 * i, 72);
+            }
+        }
+        for (i, have) in parts.iter().enumerate() {
+            let tile = if *have { 0x1c0 } else { 0x141 } + i;
+            c.tile(26 + 3 * i as i32, 76, tile);
+        }
+        c.text(10, 12, " RAYGUN   POGO    KEYCARDS  ", true);
+        for row in 13..=15 {
+            c.glyph(18, row, grey);
+            c.glyph(25, row, grey);
+        }
+        c.tile(13, 108, 0x19e);
+        if pogo {
+            c.tile(21, 116, 0x19f);
+        }
+        let key_spots = [(29, 107), (33, 107), (29, 125), (33, 125)];
+        for (k, (col, y)) in key_spots.iter().enumerate() {
+            if keys[k] {
+                c.tile(*col, *y, 0x1a8 + k);
+            }
+        }
+        c.text(10, 16, " CHARGE  ", true);
+        c.glyph(25, 16, grey);
+        c.number_right(13 + ammo.to_string().len() as i32 - 1, 17, ammo as i64);
+        c.glyph(18, 17, grey);
+        c.glyph(25, 17, grey);
+        c.text(10, 18, "     PLEASE PRESS A KEY     ", true);
+    }
+
+    /// The "Keens Left" window (`FUN_8fbc`): one little map Keen per life.
+    fn draw_keens_left(&mut self, timer: u32) {
+        let lives = self.lives;
+        let Some(mut c) = self.canvas() else { return };
+        if !c.zoom_frame(16, 4, timer as usize) {
+            return;
+        }
+        c.text(16, 10, "   Keens Left", false);
+        let g = c.g;
+        if let Some(keen) = g.sprites.iter().find(|s| s.name == "MAPKEEND1") {
+            for i in 0..lives.clamp(0, 6) {
+                c.sprite(keen, 17 + 2 * i, 91);
+            }
+        }
+    }
+
     fn draw_title(&mut self) {
         // Blue background.
         for b in self.framebuffer.iter_mut() {
@@ -913,8 +1042,7 @@ impl Game {
         draw_text(fb, fonts, centered(keys, 1), 140, keys, 1, Some(7));
     }
 
-    /// A vertical list of highlighted options with a '>' pointer, shared by the
-    /// main menu and the difficulty select.
+    /// A vertical list of highlighted options with a '>' pointer (the main menu).
     fn draw_option_screen(&mut self, header: &str, labels: &[&'static str], index: usize, hint: &str) {
         for b in self.framebuffer.iter_mut() {
             *b = 1; // blue background, like the title
@@ -944,11 +1072,6 @@ impl Game {
     fn draw_menu(&mut self) {
         let labels: Vec<&'static str> = MenuItem::ALL.iter().map(|m| m.label()).collect();
         self.draw_option_screen("MAROONED ON MARS", &labels, self.menu_index, "UP DOWN CHOOSE   SPACE SELECT");
-    }
-
-    fn draw_difficulty(&mut self) {
-        let labels: Vec<&'static str> = Difficulty::ALL.iter().map(|d| d.label()).collect();
-        self.draw_option_screen("SELECT DIFFICULTY", &labels, self.diff_index, "UP DOWN CHOOSE   SPACE START");
     }
 
     /// Render a full-screen page of centred text lines over the blue backdrop.
@@ -1079,7 +1202,47 @@ fn draw_text(fb: &mut [u8], fonts: &[Vec<u8>], x: i32, y: i32, text: &str, scale
     }
 }
 
-fn blit_sprite(fb: &mut [u8], sprite: &formats::Sprite, x: i32, y: i32) {
+/// Stamp the done marker over every finished level's entrance on the world
+/// map and remove the entrance (KEEN1.EXE `FUN_8110` + the loop in `FUN_7cb6`).
+/// An entrance is the first cell of its code (low 15 bits) in row-major order;
+/// if the cell to its right has the same code it is a 2x2 building, which
+/// also clears that level's gate cells (bit 15 set).
+fn mark_done_levels(map: &mut Level, done: &[bool; 17]) {
+    let w = map.width;
+    let mut first: [Option<(usize, usize, bool)>; 17] = [None; 17];
+    for y in 0..map.height {
+        let mut x = 0;
+        while x < w {
+            let code = (map.objects[y * w + x] & 0x7fff) as usize;
+            if (1..=16).contains(&code) && first[code].is_none() {
+                let wide = x + 1 < w && (map.objects[y * w + x + 1] & 0x7fff) as usize == code;
+                first[code] = Some((x, y, wide));
+                if wide {
+                    x += 1;
+                }
+            }
+            x += 1;
+        }
+    }
+    for (code, entry) in first.iter().enumerate() {
+        let Some((x, y, wide)) = *entry else { continue };
+        if !done[code] {
+            continue;
+        }
+        if wide && y + 1 < map.height {
+            for (i, (dx, dy)) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+                let at = (y + dy) * w + x + dx;
+                map.objects[at] = 0;
+                map.tiles[at] = 0x4e + i as u16;
+            }
+        } else {
+            map.objects[y * w + x] = 0;
+            map.tiles[y * w + x] = 0x4d;
+        }
+    }
+}
+
+pub(crate) fn blit_sprite(fb: &mut [u8], sprite: &formats::Sprite, x: i32, y: i32) {
     for row in 0..sprite.height as i32 {
         let dy = y + row;
         if dy < 0 || dy >= HEIGHT as i32 {
@@ -1146,44 +1309,105 @@ mod tests {
     }
 
     #[test]
-    fn menu_picks_difficulty_and_sets_lives() {
+    fn new_game_starts_on_the_map_with_the_original_rules() {
         if game_file("KEEN1.EXE").is_none() {
             eprintln!("skipping: game/ not present");
             return;
         }
         let mut game = Game::new();
-        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL01.CK1"] {
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL03.CK1"] {
             game.load_file(name, &game_file(name).unwrap());
         }
         game.title().expect("title");
-        assert!(game.on_title());
-
-        // Space opens the main menu (NEW GAME highlighted first).
-        game.tick(input::JUMP);
-        assert!(game.on_menu(), "Space opens the main menu");
-        // Selecting NEW GAME opens the difficulty select (default NORMAL).
+        game.tick(input::JUMP); // title -> menu
+        game.tick(0);
+        game.tick(input::JUMP); // NEW GAME starts straight away: no difficulty select
+        assert!(game.on_map());
+        assert!(game.on_keens_left(), "the Keens Left window opens over the map");
+        assert_eq!((game.lives(), game.ammo(), game.score()), (4, 0, 0));
+        // It closes on a key, once every key is released.
         game.tick(0);
         game.tick(input::JUMP);
-        assert!(game.on_difficulty(), "NEW GAME opens the difficulty select");
-        assert_eq!(game.difficulty(), "NORMAL");
+        game.tick(0);
+        assert!(!game.on_keens_left());
 
-        // Up wraps to EASY; two Downs land on HARD. (A release between presses
-        // is needed for the rising-edge detection.)
-        game.tick(0);
-        game.tick(input::UP);
-        assert_eq!(game.difficulty(), "EASY");
-        game.tick(0);
-        game.tick(input::DOWN);
-        game.tick(0);
-        game.tick(input::DOWN);
-        assert_eq!(game.difficulty(), "HARD");
+        // Score: a ship part is worth 10000; every 20000 gives an extra life.
+        game.add_score(PART_POINTS);
+        game.add_score(PART_POINTS);
+        assert_eq!(game.lives(), 5, "20000 points give an extra life");
+        game.add_score(19_999);
+        assert_eq!(game.lives(), 5);
+        game.add_score(1);
+        assert_eq!(game.lives(), 6, "and again at 40000");
 
-        // Confirm: the game begins on the map with Hard's three lives.
-        game.tick(0);
+        // Dying in level 3 takes back its ship part and returns Keen to the map
+        // at the spot he entered from.
+        let start = game.world.as_ref().map(|w| (w.player.x, w.player.y)).unwrap();
+        game.enter_level(3).expect("level 3");
+        game.parts[1] = true;
+        game.keys[0] = true;
+        game.die_to_map();
+        assert!(game.on_map());
+        assert!(!game.parts[1], "the level's part is lost again");
+        assert!(!game.keys[0]);
+        assert_eq!(game.lives(), 5);
+        assert_eq!(game.levels_done(), 0, "a death does not finish the level");
+        let back = game.world.as_ref().map(|w| (w.player.x, w.player.y)).unwrap();
+        assert_eq!(back, start, "Keen is back where he entered");
+
+        // The game goes on at zero lives and ends below zero.
+        game.lives = 0;
+        game.enter_level(3).unwrap();
+        game.die_to_map();
+        assert!(game.game_over());
+
+        // Leaving a level alive with all four parts wins.
+        game.restart().unwrap();
+        game.enter_level(3).unwrap();
+        game.parts = [true; 4];
+        game.return_to_map();
+        assert!(game.won());
+    }
+
+    #[test]
+    fn finished_levels_get_done_markers_and_lose_their_gates() {
+        let Some(bytes) = game_file("LEVEL80.CK1") else { return };
+        let mut map = read_level(&bytes).unwrap();
+        let w = map.width;
+        // Level 1's building: entrance code 1 with gate cells 0x8001 at (22,39),(22,40).
+        assert_eq!(map.objects[39 * w + 22], 0x8001);
+        let mut done = [false; 17];
+        done[1] = true;
+        mark_done_levels(&mut map, &done);
+        assert_eq!(map.objects[39 * w + 22], 0, "the gate is gone");
+        assert_eq!(map.objects[40 * w + 22], 0);
+        assert!(!map.objects.iter().any(|&v| v & 0x7fff == 1), "level 1 can't be entered again");
+        assert_eq!(map.tiles[39 * w + 21..39 * w + 23], [0x4e, 0x4f]);
+        assert_eq!(map.tiles[40 * w + 21..40 * w + 23], [0x50, 0x51]);
+        // Level 7's gate stays until level 7 is done.
+        assert_eq!(map.objects[10 * w + 27], 0x8007);
+    }
+
+    #[test]
+    fn status_screen_opens_and_closes() {
+        if game_file("KEEN1.EXE").is_none() {
+            eprintln!("skipping: game/ not present");
+            return;
+        }
+        let mut game = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1"] {
+            game.load_file(name, &game_file(name).unwrap());
+        }
+        game.begin().unwrap();
+        game.mode = Mode::Playing;
+        game.tick(input::STATUS);
+        assert!(game.on_status());
+        for _ in 0..30 {
+            game.tick(0); // let the window zoom open
+        }
+        assert!(game.on_status());
         game.tick(input::JUMP);
-        assert!(game.on_map(), "confirming starts the game");
-        assert!(!game.on_difficulty());
-        assert_eq!(game.lives(), 3, "Hard starts with three lives");
+        assert!(!game.on_status(), "any key closes the status screen");
     }
 
     #[test]
@@ -1233,7 +1457,7 @@ mod tests {
         }
         game.begin().unwrap();
         // Set a distinctive state.
-        game.parts = [true, false, true, false]; // joystick + vacuum
+        game.parts = [true, false, true, false]; // battery + vacuum
         game.has_pogo = true;
         game.keys = [false, true, false, false];
         game.levels_done[3] = true;
@@ -1244,10 +1468,9 @@ mod tests {
 
         let bytes = game.save();
         assert_eq!(bytes.len(), 92);
-        // Documented offsets: joystick@4, pogo@6, battery@0, score@54.
-        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 1, "joystick flag");
-        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 1, "pogo flag");
-        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 0, "no battery");
+        // Documented offsets: battery@0, vacuum@2, joystick@4, pogo@6, whiskey@8.
+        let flag = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+        assert_eq!((flag(0), flag(2), flag(4), flag(6), flag(8)), (1, 1, 0, 1, 0));
         assert_eq!(i32::from_le_bytes([bytes[54], bytes[55], bytes[56], bytes[57]]), 12345);
 
         let mut restored = Game::new();

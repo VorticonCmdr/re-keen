@@ -585,8 +585,8 @@ impl World {
         let right = input & input::RIGHT != 0;
         let up = input & input::UP != 0;
         let down = input & input::DOWN != 0;
-        let enter = (input & (input::UP | input::JUMP)) != 0
-            && (self.prev_input & (input::UP | input::JUMP)) == 0;
+        // Either button held enters a level; Up does not (KEEN1.EXE FUN_a838).
+        let enter = input & (input::JUMP | input::FIRE) != 0;
         self.prev_input = input;
 
         let vx = match (left, right) {
@@ -621,7 +621,8 @@ impl World {
             p.anim = p.anim.wrapping_add(1);
         }
 
-        // A level entrance under Keen, chosen with Up/Jump.
+        // A level entrance under Keen. Gate cells carry bit 15; the level is the
+        // low byte.
         if enter {
             let x0 = (p.x / T).floor() as i32;
             let x1 = ((p.x + p.w - 1.0) / T).floor() as i32;
@@ -632,7 +633,7 @@ impl World {
                     if cx < 0 || cy < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
                         continue;
                     }
-                    let code = level.objects[(cy as usize) * level.width + cx as usize];
+                    let code = level.objects[(cy as usize) * level.width + cx as usize] & 0xff;
                     if (1..=16).contains(&code) {
                         events.enter_level = Some(code as u8);
                         break 'find;
@@ -1367,11 +1368,13 @@ mod tests {
         let i = info();
         let mut world = World::new_map(&level, &graphics());
         assert!(world.actors().is_empty(), "the map spawns no enemies");
-        // Walk right onto the entrance (no gravity on the map), then press Up.
+        // Walk right onto the entrance (no gravity on the map). Up does not
+        // enter; a button does.
         for _ in 0..6 {
             world.step(input::RIGHT, &level, &i, [false; 4]);
         }
-        let e = world.step(input::UP, &level, &i, [false; 4]);
+        assert_eq!(world.step(input::UP, &level, &i, [false; 4]).enter_level, None);
+        let e = world.step(input::JUMP, &level, &i, [false; 4]);
         assert_eq!(e.enter_level, Some(3));
     }
 

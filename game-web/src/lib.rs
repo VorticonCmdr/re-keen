@@ -75,9 +75,14 @@ impl WebGame {
         self.game.on_menu()
     }
 
-    /// Whether the difficulty select is showing.
-    pub fn on_difficulty(&self) -> bool {
-        self.game.on_difficulty()
+    /// Whether the status screen is showing.
+    pub fn on_status(&self) -> bool {
+        self.game.on_status()
+    }
+
+    /// Whether the "Keens Left" window is showing.
+    pub fn on_keens_left(&self) -> bool {
+        self.game.on_keens_left()
     }
 
     /// Whether the story screen is showing.
@@ -88,11 +93,6 @@ impl WebGame {
     /// Whether the help screen is showing.
     pub fn on_help(&self) -> bool {
         self.game.on_help()
-    }
-
-    /// The highlighted/chosen difficulty ("EASY"/"NORMAL"/"HARD").
-    pub fn difficulty(&self) -> String {
-        self.game.difficulty().to_string()
     }
 
     /// Whether the player is on the overworld map.

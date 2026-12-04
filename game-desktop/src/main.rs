@@ -186,6 +186,9 @@ fn read_input(window: &Window) -> u32 {
     if down(&[Key::Space]) {
         bits |= input::JUMP;
     }
+    if down(&[Key::Enter]) {
+        bits |= input::STATUS;
+    }
     if down(&[Key::LeftCtrl, Key::RightCtrl]) {
         bits |= input::FIRE;
     }
