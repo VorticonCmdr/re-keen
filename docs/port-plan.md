@@ -29,7 +29,7 @@ corrected against them. The biggest surprises: the game runs at about 24 fps
 with movement scaled by timer tics, the difficulty select does not exist, and
 switches, bridges and dark levels are Keen 2/3 code that no Keen 1 level uses.
 
-## Phase 1: Core game-flow corrections
+## Phase 1: Core game-flow corrections — done
 
 - **Timing**: switch the simulation to the original frame model: one frame per
   6 PIT tics (145.65 Hz timer, about 24.3 fps), velocities in 1/256 px per tic,
@@ -47,7 +47,12 @@ switches, bridges and dark levels are Keen 2/3 code that no Keen 1 level uses.
   status line as the in-game display.
 - **Save format**: fix the ship-part order to match the executable.
 
-## Phase 2: Exact physics and controls
+## Phase 2: Exact physics and controls — done
+
+Walking and a full jump match the original frame by frame (measured in
+DOSBox from Keen's object in memory; both are regression tests in `world.rs`).
+The original layout is the default; Z/X/C are alternatives.
+
 
 - Keen's physics from the notes: walk acceleration 2 per tic up to 120,
   friction 3, air control, gravity 3 per tic clamped to [-400, 200], the 6-frame
@@ -62,7 +67,7 @@ switches, bridges and dark levels are Keen 2/3 code that no Keen 1 level uses.
 - Exact player animation: wind-up frames, pogo frames, shooting pose of at least
   36 tics, death sequence.
 
-## Phase 3: Exact creatures and objects
+## Phase 3: Exact creatures and objects — done
 
 - Each creature's state machine, speeds, timers and random choices from the
   notes, using the original's two random generators: Yorp (stomp stun, push),
@@ -76,6 +81,23 @@ switches, bridges and dark levels are Keen 2/3 code that no Keen 1 level uses.
 - Sleep/wake windows and off-screen culling as in the original.
 
 ## Phase 4: Remaining tile behaviours and map features
+
+Done: group tile animation, 0x8f blanks, two-cell sliding doors, the exit walk,
+level 13's teleporter (without its arrival animation), map movement, entering
+with a button, kept position, dead-zone camera, done markers and gates. The map
+and level 1 start are pixel-identical to the original.
+
+Open:
+
+- Yorp-statue message windows.
+- Map teleporters with their 16-frame animation, and the arrival animation
+  after level 13's teleporter.
+- The ship's missing-parts window.
+- The Vorticon death border flash: `World::border` exists, but the shells
+  draw no border yet.
+
+Original scope:
+
 
 - Tile animation by the original per-group lookup (every 16 tics); pickups and
   opened doors leave tile 0x8f.
