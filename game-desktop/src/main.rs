@@ -1,0 +1,200 @@
+//! Desktop shell for the Commander Keen 1 core.
+//!
+//! Mirrors the web shell with native I/O: it reads the game files from a
+//! directory, drives the same `game_core::Game` at a fixed timestep, presents
+//! its software framebuffer in a window (scaled, nearest-neighbour) and feeds
+//! its audio samples to the sound device. No game logic lives here — the core
+//! owns it, so desktop and web stay pixel-identical.
+//!
+//! Usage: `game-desktop [GAME_DIR]` (default `game`). Arrow keys move, Space
+//! jumps, Esc quits.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use game_core::{input, Game, EGA_PALETTE, HEIGHT, WIDTH};
+use minifb::{Key, Scale, Window, WindowOptions};
+
+const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60); // 60 Hz fixed step
+const REQUIRED: [&str; 5] =
+    ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL01.CK1"];
+
+fn main() {
+    let dir = std::env::args().nth(1).unwrap_or_else(|| "game".to_string());
+    let dir = PathBuf::from(dir);
+
+    let mut game = Game::new();
+    match load_files(&mut game, &dir) {
+        Ok(()) => match game.begin() {
+            Ok(()) => println!("Loaded game from {}", dir.display()),
+            Err(e) => eprintln!("Could not start the game ({e}); showing the test pattern."),
+        },
+        Err(e) => eprintln!("Could not read game files from {} ({e}); showing the test pattern.", dir.display()),
+    }
+
+    // Headless self-check (no window): run a few ticks and report, so the native
+    // load/begin/tick path can be verified in CI or over a terminal.
+    if std::env::var_os("KEEN_HEADLESS").is_some() {
+        for i in 0..90 {
+            game.tick(if i > 30 { input::RIGHT } else { 0 });
+        }
+        let non_black = game.framebuffer().iter().filter(|&&c| c != 0).count();
+        println!("headless: ticked 90 frames, non-black pixels = {non_black}, score = {}", game.score());
+        return;
+    }
+
+    let mut window = Window::new(
+        "Commander Keen 1",
+        WIDTH,
+        HEIGHT,
+        WindowOptions { scale: Scale::X4, resize: true, ..WindowOptions::default() },
+    )
+    .expect("failed to open window");
+    window.set_target_fps(60);
+
+    // Audio: a lock-protected ring the main loop fills and the device drains.
+    let ring = Arc::new(Mutex::new(VecDeque::<f32>::new()));
+    let (sample_rate, _stream) = match start_audio(ring.clone()) {
+        Ok((sr, stream)) => (sr, Some(stream)),
+        Err(e) => {
+            eprintln!("Audio unavailable ({e}); continuing without sound.");
+            (44_100, None)
+        }
+    };
+
+    // Scaled RGB buffer handed to the window.
+    let mut frame = vec![0u32; WIDTH * HEIGHT];
+    let mut accumulator = Duration::ZERO;
+    let mut last = Instant::now();
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        let now = Instant::now();
+        accumulator += now - last;
+        last = now;
+
+        let bits = read_input(&window);
+        let mut steps = 0;
+        while accumulator >= TICK && steps < 8 {
+            game.tick(bits);
+            accumulator -= TICK;
+            steps += 1;
+        }
+        if accumulator > TICK * 8 {
+            accumulator = Duration::ZERO;
+        }
+
+        // Keep roughly 0.1 s of audio queued ahead.
+        top_up_audio(&mut game, &ring, sample_rate);
+
+        // Indexed framebuffer -> 0x00RRGGBB.
+        for (dst, &index) in frame.iter_mut().zip(game.framebuffer()) {
+            let [r, g, b] = EGA_PALETTE[(index & 0x0f) as usize];
+            *dst = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+        }
+        window
+            .update_with_buffer(&frame, WIDTH, HEIGHT)
+            .expect("failed to present frame");
+    }
+}
+
+/// Read the five required files from `dir` and hand them to the core.
+fn load_files(game: &mut Game, dir: &Path) -> std::io::Result<()> {
+    for name in REQUIRED {
+        let path = find_case_insensitive(dir, name)?;
+        let bytes = std::fs::read(path)?;
+        game.load_file(name, &bytes);
+    }
+    Ok(())
+}
+
+/// Find `name` in `dir`, ignoring case (the originals are upper-case, but a
+/// user's copy may not be).
+fn find_case_insensitive(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let exact = dir.join(name);
+    if exact.exists() {
+        return Ok(exact);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+            return Ok(entry.path());
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {name}")))
+}
+
+/// Map the keyboard to the shared input bitfield.
+fn read_input(window: &Window) -> u32 {
+    let mut bits = 0;
+    let down = |keys: &[Key]| keys.iter().any(|&k| window.is_key_down(k));
+    if down(&[Key::Left, Key::A]) {
+        bits |= input::LEFT;
+    }
+    if down(&[Key::Right, Key::D]) {
+        bits |= input::RIGHT;
+    }
+    if down(&[Key::Up, Key::W]) {
+        bits |= input::UP;
+    }
+    if down(&[Key::Down, Key::S]) {
+        bits |= input::DOWN;
+    }
+    if down(&[Key::Space]) {
+        bits |= input::JUMP;
+    }
+    if down(&[Key::LeftCtrl, Key::RightCtrl]) {
+        bits |= input::FIRE;
+    }
+    bits
+}
+
+/// Generate audio blocks until about 0.1 s is queued ahead of playback.
+fn top_up_audio(game: &mut Game, ring: &Arc<Mutex<VecDeque<f32>>>, sample_rate: u32) {
+    let target = sample_rate as usize / 10;
+    let queued = ring.lock().map(|q| q.len()).unwrap_or(usize::MAX);
+    if queued >= target {
+        return;
+    }
+    let mut block = vec![0.0f32; target - queued];
+    game.fill_audio(&mut block, sample_rate);
+    if let Ok(mut q) = ring.lock() {
+        q.extend(block);
+    }
+}
+
+/// Open the default output device and stream samples pulled from `ring`.
+fn start_audio(
+    ring: Arc<Mutex<VecDeque<f32>>>,
+) -> Result<(u32, cpal::Stream), Box<dyn std::error::Error>> {
+    let host = cpal::default_host();
+    let device = host.default_output_device().ok_or("no output device")?;
+    let config = device.default_output_config()?;
+    let sample_rate = config.sample_rate().0;
+    let channels = config.channels() as usize;
+
+    let fill = move |out: &mut [f32]| {
+        let mut q = ring.lock().unwrap();
+        for frame in out.chunks_mut(channels) {
+            let sample = q.pop_front().unwrap_or(0.0);
+            for slot in frame.iter_mut() {
+                *slot = sample; // same sample on every channel (mono source)
+            }
+        }
+    };
+
+    let err = |e| eprintln!("audio stream error: {e}");
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_output_stream(
+            &config.into(),
+            move |data: &mut [f32], _| fill(data),
+            err,
+            None,
+        )?,
+        other => return Err(format!("unsupported sample format {other:?}").into()),
+    };
+    stream.play()?;
+    Ok((sample_rate, stream))
+}

@@ -7,7 +7,7 @@
 # game-desktop (later): winit + pixels + cpal shell linking game-core directly.
 [workspace]
 resolver = "2"
-members = ["game-core", "game-web"]
+members = ["game-core", "game-web", "game-desktop"]
 
 [profile.release]
 opt-level = "s"

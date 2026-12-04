@@ -1,0 +1,10 @@
+[package]
+name = "game-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop shell for Commander Keen 1: minifb framebuffer window + cpal audio, linking game-core directly."
+
+[dependencies]
+game-core = { path = "../game-core" }
+minifb = "0.27"
+cpal = "0.15"
