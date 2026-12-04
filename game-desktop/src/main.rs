@@ -7,7 +7,8 @@
 //! owns it, so desktop and web stay pixel-identical.
 //!
 //! Usage: `game-desktop [GAME_DIR]` (default `game`). The controls are the
-//! original's (see `read_input`). Files the game writes (SCORES.CK1,
+//! original's plus a dedicated fire key, C (see `read_input`). The game
+//! pauses while the window is in the background. Files the game writes (SCORES.CK1,
 //! SAVEDn.CK1) go to `GAME_DIR/saves`, so the original files are never
 //! overwritten; `KEEN_SAVE_DIR` picks another directory.
 
@@ -97,6 +98,14 @@ fn main() {
             if let Some(key) = game_key(k, false) {
                 game.key_up(key);
             }
+        }
+
+        // Pause while the window is in the background, so the game does not
+        // run on without the player (KEEN_NO_PAUSE=1 keeps it running).
+        if !window.is_active() && std::env::var_os("KEEN_NO_PAUSE").is_none() {
+            accumulator = Duration::ZERO;
+            window.update();
+            continue;
         }
 
         let bits = read_input(&window);

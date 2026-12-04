@@ -7,13 +7,15 @@
   <div id="level-list" class="level-tabs" role="tablist" aria-label="Open levels"></div>
   <div class="file-actions">
     <span id="draft-state" role="status">No level open</span>
-    <button id="import" class="ghost" title="Add individual game files"><i data-icon="file"></i><span>Add files</span></button>
+    <button id="import" class="ghost" title="Add game files or a .zip level pack"><i data-icon="file"></i><span>Add files</span></button>
     <button id="open-folder" class="ghost" title="Open a game folder"><i data-icon="folder"></i><span>Open folder</span></button>
     <button id="new-level"><i data-icon="plus"></i><span>New</span></button>
+    <button id="export-pack" class="ghost" disabled title="Download all open LEVEL01–16, 80, 81 and 90 as one .zip level pack"><i data-icon="download"></i><span>Export pack</span></button>
+    <button id="playtest" disabled title="Play-test this level in the game (Ctrl/⌘ Enter)"><i data-icon="play"></i><span>Play-test</span></button>
     <button id="export" class="primary" disabled title="Download this level (Ctrl/⌘ S)"><i data-icon="download"></i><span>Download .CK1</span></button>
     <a href="./viewer.html" class="btn ghost" title="Asset viewer"><span>Viewer</span><i data-icon="external"></i></a>
   </div>
-  <input id="files" type="file" multiple accept=".ck1,.exe"><input id="folder" type="file" webkitdirectory multiple>
+  <input id="files" type="file" multiple accept=".ck1,.exe,.zip"><input id="folder" type="file" webkitdirectory multiple>
 </header>
 <div class="workspace">
 <aside class="left-panel">
@@ -77,8 +79,9 @@
     <dt>View</dt><dd><kbd>G</kbd> Grid <kbd>O</kbd> Objects <kbd>C</kbd> Collision <kbd>Tab</kbd> switch layer</dd>
     <dt>Keyboard painting</dt><dd><kbd>Arrows</kbd> move the cursor (<kbd>Shift</kbd> for 8) · <kbd>Enter</kbd> paint</dd>
     <dt>Save</dt><dd><kbd>Ctrl/⌘ S</kbd> download the level</dd>
+    <dt>Play-test</dt><dd><kbd>Ctrl/⌘ Enter</kbd> play this level in the game (LEVEL01–16 and the LEVEL80 world map), in its own tab</dd>
   </dl>
-  <p class="hint">Copying a selection takes both layers. World-map levels use object numbers 1–16 as level entrances.</p></dialog>
+  <p class="hint">Copying a selection takes both layers. World-map levels use object numbers 1–16 as level entrances. Drop or add a .zip level pack to open all its levels.</p></dialog>
 <dialog id="goto-dialog"><form id="goto-form"><div class="dialog-title"><h2>Go to a cell</h2><button type="button" class="icon-btn ghost" data-close="goto-dialog" aria-label="Close"><i data-icon="close"></i></button></div><div class="form-row"><label>Column (from 0)<input id="goto-x" type="number" min="0" value="0" required></label><label>Row (from 0)<input id="goto-y" type="number" min="0" value="0" required></label></div><div class="dialog-actions"><button class="primary" type="submit">Go</button></div></form></dialog>
 <script type="module" src="/src/level-editor.js"></script>
 </body></html>

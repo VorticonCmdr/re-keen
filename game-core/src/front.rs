@@ -129,6 +129,13 @@ pub(crate) struct Popup {
     back: Box<Mode>,
 }
 
+impl Popup {
+    /// Whether the window sits over a level or the map (not a front screen).
+    pub(crate) fn over_level(&self) -> bool {
+        matches!(*self.back, Mode::Playing)
+    }
+}
+
 impl Game {
     fn has_key(keys: &[Key], k: Key) -> bool {
         keys.contains(&k)
@@ -172,7 +179,7 @@ impl Game {
         let Game { graphics, framebuffer, tileinfo, anim_start, .. } = self;
         let Some(graphics) = graphics.as_ref() else { return };
         let tiles = Tiles { graphics, info: tileinfo, anim_start, frame };
-        tiles.draw_level(&mut framebuffer[..], level, cam.0, cam.1);
+        tiles.draw_level(&mut framebuffer[..], crate::WIDTH, level, cam.0, cam.1);
     }
 
     fn backdrop(&mut self, cam: (i32, i32)) {

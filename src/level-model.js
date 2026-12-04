@@ -95,15 +95,15 @@ export class LevelDocument {
   cancel() { if(this.pending){for(const c of this.pending.changes.values())this.level[c.layer][c.i]=c.before;this.pending=null;} }
   replace(level,label='Resize level') { this.commit();const before=cloneLevel(this.level);this.level=cloneLevel(level);this.record({label,before,after:cloneLevel(level)}); }
   undo() { this.commit();const a=this.undoStack.pop();if(!a)return false;if(a.changes)for(const c of a.changes)this.level[c.layer][c.i]=c.before;else this.level=cloneLevel(a.before);this.redoStack.push(a);this.revision++;return true; }
-  redo() { const a=this.redoStack.pop();if(!a)return false;if(a.changes)for(const c of a.changes)this.level[c.layer][c.i]=c.after;else this.level=cloneLevel(a.after);this.undoStack.push(a);this.revision++;return true; }
+  redo() { this.commit();const a=this.redoStack.pop();if(!a)return false;if(a.changes)for(const c of a.changes)this.level[c.layer][c.i]=c.after;else this.level=cloneLevel(a.after);this.undoStack.push(a);this.revision++;return true; }
   fill(layer,x,y,value) {
     const {width,height}=this.level,plane=this.level[layer],old=plane[y*width+x];if(old===value)return false;
     this.begin('Flood fill');const queue=[y*width+x],seen=new Uint8Array(width*height);seen[queue[0]]=1;
     for(let i=0;i<queue.length;i++){const n=queue[i],cx=n%width,cy=Math.floor(n/width);this.set(layer,cx,cy,value);for(const next of [cx>0?n-1:-1,cx<width-1?n+1:-1,cy>0?n-width:-1,cy<height-1?n+width:-1])if(next>=0&&!seen[next]&&plane[next]===old){seen[next]=1;queue.push(next);}}
     return this.commit();
   }
-  paste(copy,x,y,layers=Object.keys(copy).filter(k=>k==='tiles'||k==='objects')) {
-    this.begin('Paste selection');for(const layer of layers)if(copy[layer])for(let yy=0;yy<copy.height;yy++)for(let xx=0;xx<copy.width;xx++)this.set(layer,x+xx,y+yy,copy[layer][yy*copy.width+xx]);return this.commit();
+  paste(copy,x,y,layers=Object.keys(copy).filter(k=>k==='tiles'||k==='objects'),label='Paste selection') {
+    this.begin(label);for(const layer of layers)if(copy[layer])for(let yy=0;yy<copy.height;yy++)for(let xx=0;xx<copy.width;xx++)this.set(layer,x+xx,y+yy,copy[layer][yy*copy.width+xx]);return this.commit();
   }
   markSaved() { this.saved=writeLevel(this.level); }
   serialize() { return {name:this.name,bytes:writeLevel(this.level),saved:this.saved}; }
