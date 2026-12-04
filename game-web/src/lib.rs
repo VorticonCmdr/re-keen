@@ -60,6 +60,21 @@ impl WebGame {
         self.game.ammo()
     }
 
+    /// Whether the player is on the overworld map.
+    pub fn on_map(&self) -> bool {
+        self.game.on_map()
+    }
+
+    /// The level currently being played (1..=16), or 0 on the map.
+    pub fn current_level(&self) -> u32 {
+        self.game.current_level()
+    }
+
+    /// How many of the 16 levels are finished.
+    pub fn levels_done(&self) -> u32 {
+        self.game.levels_done()
+    }
+
     /// Debug: player world x/y and camera x/y, as [px, py, camx, camy].
     pub fn debug_state(&self) -> Vec<f32> {
         self.game.debug_state()

@@ -68,9 +68,16 @@ pub struct Game {
     tileinfo: Vec<TileInfo>,
     /// Gameplay state (player, physics).
     world: Option<World>,
-    /// Running score and whether the level exit was reached.
+    /// Running score and whether the whole game has been completed.
     score: u32,
     exit_reached: bool,
+    /// Overworld progress: whether we are on the map, which level is open
+    /// (0 = none/map), which of levels 1..=16 are finished, and ammo carried
+    /// between levels.
+    on_map: bool,
+    current_level: u8,
+    levels_done: [bool; 17],
+    carry_ammo: u32,
     /// PC-speaker effects and the one currently playing.
     sounds: Vec<Sound>,
     active_sound: Option<usize>,
@@ -107,6 +114,10 @@ impl Game {
             world: None,
             score: 0,
             exit_reached: false,
+            on_map: false,
+            current_level: 0,
+            levels_done: [false; 17],
+            carry_ammo: 5,
             sounds: Vec::new(),
             active_sound: None,
             active_priority: 0,
@@ -135,8 +146,9 @@ impl Game {
             .ok_or_else(|| format!("Missing {name}"))
     }
 
-    /// Decode graphics (EGAHEAD/EGALATCH/EGASPRIT), the tile-info from the
-    /// executable (KEEN1.EXE), and LEVEL01, then spawn the player and play.
+    /// Decode graphics (EGAHEAD/EGALATCH/EGASPRIT) and the tile-info from the
+    /// executable (KEEN1.EXE), then start on the overworld map (LEVEL80),
+    /// falling back to LEVEL01 as a single level if there is no map.
     pub fn begin(&mut self) -> Result<(), String> {
         let graphics = read_graphics(
             self.file("EGAHEAD.CK1")?,
@@ -144,14 +156,11 @@ impl Game {
             self.file("EGASPRIT.CK1")?,
         )
         .map_err(|e| e.to_string())?;
-        let level = read_level(self.file("LEVEL01.CK1")?).map_err(|e| e.to_string())?;
 
         // Tile collision/behaviour lives in the unpacked executable.
         let exe = unpack_pklite(self.file("KEEN1.EXE")?).map_err(|e| e.to_string())?;
         let tileinfo = find_tile_info(&exe.image, graphics.tiles.len())
             .ok_or("Could not locate tile info in KEEN1.EXE")?;
-
-        let world = World::new(&level, &graphics);
 
         // Sound effects are optional: without SOUNDS.CK1 the game is silent.
         let sounds = self
@@ -161,16 +170,62 @@ impl Game {
             .unwrap_or_default();
 
         self.graphics = Some(graphics);
-        self.level = Some(level);
         self.tileinfo = tileinfo;
-        self.world = Some(world);
         self.sounds = sounds;
         self.active_sound = None;
         self.active_priority = 0;
         self.score = 0;
         self.exit_reached = false;
+        self.levels_done = [false; 17];
+        self.carry_ammo = 5;
         self.mode = Mode::Playing;
+
+        if self.open_map().is_err() {
+            self.enter_level(1)?;
+        }
         Ok(())
+    }
+
+    /// Load the overworld map (LEVEL80) and stand Keen on it.
+    fn open_map(&mut self) -> Result<(), String> {
+        let level = read_level(self.file("LEVEL80.CK1")?).map_err(|e| e.to_string())?;
+        let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
+        let world = World::new_map(&level, graphics);
+        self.level = Some(level);
+        self.world = Some(world);
+        self.on_map = true;
+        self.current_level = 0;
+        Ok(())
+    }
+
+    /// Load level `n` (1..=16) as a platforming level, carrying ammo in.
+    fn enter_level(&mut self, n: u8) -> Result<(), String> {
+        let name = format!("LEVEL{n:02}.CK1");
+        let level = read_level(self.file(&name)?).map_err(|e| e.to_string())?;
+        let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
+        let mut world = World::new(&level, graphics);
+        world.set_ammo(self.carry_ammo);
+        self.level = Some(level);
+        self.world = Some(world);
+        self.on_map = false;
+        self.current_level = n;
+        Ok(())
+    }
+
+    /// Finish the current level: carry ammo out, mark it done, and return to the
+    /// map. When every level is done the whole game is complete.
+    fn return_to_map(&mut self) {
+        if let Some(w) = self.world.as_ref() {
+            self.carry_ammo = w.ammo();
+        }
+        let n = self.current_level as usize;
+        if (1..self.levels_done.len()).contains(&n) {
+            self.levels_done[n] = true;
+        }
+        let _ = self.open_map();
+        if self.levels_done[1..=16].iter().all(|&d| d) {
+            self.exit_reached = true;
+        }
     }
 
     /// Advance the simulation one fixed step. The shell calls this as real time
@@ -214,8 +269,12 @@ impl Game {
             self.play_sound("SHOTHIT");
         }
         if events.reached_exit {
-            self.exit_reached = true;
             self.play_sound("LVLDONESND");
+            self.return_to_map();
+        }
+        if let Some(n) = events.enter_level {
+            self.play_sound("GOINDOORSND");
+            let _ = self.enter_level(n); // a missing file just leaves us on the map
         }
         if events.died {
             self.play_sound("KEENDIESND");
@@ -324,14 +383,33 @@ impl Game {
         self.score
     }
 
-    /// Whether the player has reached the level exit.
+    /// Whether the whole game has been completed (every level finished).
     pub fn exit_reached(&self) -> bool {
         self.exit_reached
     }
 
-    /// Remaining raygun ammo.
+    /// Whether the player is on the overworld map (vs. inside a level).
+    pub fn on_map(&self) -> bool {
+        self.on_map
+    }
+
+    /// The level currently being played (1..=16), or 0 on the map.
+    pub fn current_level(&self) -> u32 {
+        self.current_level as u32
+    }
+
+    /// How many of the 16 levels are finished.
+    pub fn levels_done(&self) -> u32 {
+        self.levels_done[1..=16].iter().filter(|&&d| d).count() as u32
+    }
+
+    /// Remaining raygun ammo (carried between levels).
     pub fn ammo(&self) -> u32 {
-        self.world.as_ref().map(|w| w.ammo()).unwrap_or(0)
+        if self.on_map {
+            self.carry_ammo
+        } else {
+            self.world.as_ref().map(|w| w.ammo()).unwrap_or(self.carry_ammo)
+        }
     }
 
     /// Debug: [player_x, player_y, camera_x, camera_y].
@@ -464,6 +542,35 @@ mod tests {
     fn framebuffer_has_native_size() {
         let game = Game::new();
         assert_eq!(game.framebuffer().len(), FRAME);
+    }
+
+    fn game_file(name: &str) -> Option<Vec<u8>> {
+        std::fs::read(format!("{}/../game/{name}", env!("CARGO_MANIFEST_DIR"))).ok()
+    }
+
+    #[test]
+    fn starts_on_map_then_enters_and_leaves_a_level() {
+        if game_file("KEEN1.EXE").is_none() {
+            eprintln!("skipping: game/ not present");
+            return;
+        }
+        let mut game = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL01.CK1"] {
+            game.load_file(name, &game_file(name).unwrap());
+        }
+        game.begin().expect("begin");
+        assert!(game.on_map(), "the game opens on the overworld map");
+        assert_eq!(game.current_level(), 0);
+
+        game.enter_level(1).expect("enter level 1");
+        assert!(!game.on_map());
+        assert_eq!(game.current_level(), 1);
+        game.tick(0); // a level frame renders without panicking
+        assert!(game.framebuffer().iter().any(|&i| i != 0));
+
+        game.return_to_map();
+        assert!(game.on_map());
+        assert_eq!(game.levels_done(), 1, "the finished level is recorded");
     }
 
     #[test]

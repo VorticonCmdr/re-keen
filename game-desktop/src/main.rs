@@ -20,7 +20,7 @@ use minifb::{Key, Scale, Window, WindowOptions};
 
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60); // 60 Hz fixed step
 const REQUIRED: [&str; 5] =
-    ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL01.CK1"];
+    ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1"];
 
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "game".to_string());
@@ -107,10 +107,16 @@ fn load_files(game: &mut Game, dir: &Path) -> std::io::Result<()> {
         let bytes = std::fs::read(path)?;
         game.load_file(name, &bytes);
     }
-    // Sound effects are optional.
-    if let Ok(path) = find_case_insensitive(dir, "SOUNDS.CK1") {
-        if let Ok(bytes) = std::fs::read(path) {
-            game.load_file("SOUNDS.CK1", &bytes);
+    // Sound effects and the 16 levels are optional (load whatever is present).
+    let mut optional: Vec<String> = vec!["SOUNDS.CK1".to_string()];
+    for n in 1..=16 {
+        optional.push(format!("LEVEL{n:02}.CK1"));
+    }
+    for name in optional {
+        if let Ok(path) = find_case_insensitive(dir, &name) {
+            if let Ok(bytes) = std::fs::read(path) {
+                game.load_file(&name, &bytes);
+            }
         }
     }
     Ok(())

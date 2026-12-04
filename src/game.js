@@ -87,10 +87,14 @@ async function main() {
     image.data.set(freshFrame());
     ctx.putImageData(image, 0, 0);
     if (playing) {
-      const done = game.exit_reached();
-      status.textContent = done
-        ? `Exit reached! Score ${game.score()}.`
-        : `LEVEL01 · Score ${game.score()} · Ammo ${game.ammo()} — ← → move, Space jumps, Ctrl fires.`;
+      if (game.exit_reached()) {
+        status.textContent = `All levels complete! Score ${game.score()}.`;
+      } else if (game.on_map()) {
+        status.textContent = `World map · ${game.levels_done()}/16 done · Score ${game.score()} — ← ↑ → ↓ walk, ↑/Space enters a level.`;
+      } else {
+        const n = String(game.current_level()).padStart(2, '0');
+        status.textContent = `LEVEL${n} · Score ${game.score()} · Ammo ${game.ammo()} — ← → move, Space jumps, Ctrl fires.`;
+      }
     }
     requestAnimationFrame(loop);
   };
@@ -129,7 +133,9 @@ async function loadLevel(game) {
     throw new Error('local files unavailable');
   }
   const names = await listing.json();
-  for (const want of ['EGAHEAD.CK1', 'EGALATCH.CK1', 'EGASPRIT.CK1', 'KEEN1.EXE', 'SOUNDS.CK1', 'LEVEL01.CK1']) {
+  const levels = Array.from({ length: 16 }, (_, i) => `LEVEL${String(i + 1).padStart(2, '0')}.CK1`);
+  const wanted = ['EGAHEAD.CK1', 'EGALATCH.CK1', 'EGASPRIT.CK1', 'KEEN1.EXE', 'SOUNDS.CK1', 'LEVEL80.CK1', ...levels];
+  for (const want of wanted) {
     const actual = names.find((n) => n.toUpperCase() === want);
     if (!actual) throw new Error(`missing ${want}`);
     const res = await fetch(`${base}__local_game/${encodeURIComponent(actual)}`);

@@ -36,6 +36,14 @@ pub enum Facing {
     Right,
 }
 
+/// A platforming level (gravity, enemies, shooting) or the overworld map
+/// (free four-directional walking, level entrances, no gravity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldKind {
+    Level,
+    Map,
+}
+
 #[derive(Clone, Copy)]
 enum Edge {
     Top,
@@ -134,11 +142,14 @@ pub struct StepEvents {
     pub fired: bool,
     pub hit_enemy: bool,
     pub hit_wall: bool,
+    /// On the overworld map: the level the player just chose to enter (1..=16).
+    pub enter_level: Option<u8>,
 }
 
 /// The gameplay state for one level.
 pub struct World {
     pub player: Player,
+    kind: WorldKind,
     actors: Vec<Actor>,
     shots: Vec<Shot>,
     ammo: u32,
@@ -150,7 +161,18 @@ pub struct World {
 impl World {
     /// Create a world for `level`, spawning Keen at object code 255 and an enemy
     /// for each recognised actor code, sizing collision boxes from `graphics`.
+    /// Build a platforming level (enemies, gravity, shooting).
     pub fn new(level: &Level, graphics: &Graphics) -> World {
+        Self::build(level, graphics, WorldKind::Level)
+    }
+
+    /// Build the overworld map: Keen at object code 255, no enemies, no gravity;
+    /// info-plane codes 1..=16 are level entrances read live during stepping.
+    pub fn new_map(level: &Level, graphics: &Graphics) -> World {
+        Self::build(level, graphics, WorldKind::Map)
+    }
+
+    fn build(level: &Level, graphics: &Graphics, kind: WorldKind) -> World {
         let keen_hitbox = graphics.sprite("KEENWALKR1").map(|s| s.hitbox).unwrap_or([4.0, 1.0, 11.0, 23.0]);
         let (mut cx, mut cy) = (level.width / 2, level.height / 2);
         let mut actors = Vec::new();
@@ -160,7 +182,8 @@ impl World {
             if obj == OBJECT_KEEN_START {
                 cx = ox;
                 cy = oy;
-            } else if let Some((right, left, stand, frames, speed)) = species(obj) {
+            } else if kind == WorldKind::Level {
+                if let Some((right, left, stand, frames, speed)) = species(obj) {
                 let s = graphics.sprite(stand);
                 let (w, h, hb) = s
                     .map(|s| (s.width as f32, s.height as f32, s.hitbox))
@@ -191,11 +214,18 @@ impl World {
                     frames,
                     speed,
                 });
+                }
             }
         }
 
         let w = (keen_hitbox[2] - keen_hitbox[0]).max(1.0);
-        let h = (keen_hitbox[3] - keen_hitbox[1]).max(1.0);
+        let full_h = (keen_hitbox[3] - keen_hitbox[1]).max(1.0);
+        // On the overworld Keen clips as roughly one tile so he fits through the
+        // narrow paths; his full platforming box is 22px tall and would not.
+        let (h, off_y) = match kind {
+            WorldKind::Level => (full_h, keen_hitbox[1]),
+            WorldKind::Map => (14.0, keen_hitbox[1] + full_h - 14.0),
+        };
         let x = (cx * TILE) as f32 + (T - w) / 2.0;
         let y = (cy * TILE) as f32;
         let player = Player {
@@ -206,13 +236,18 @@ impl World {
             w,
             h,
             off_x: keen_hitbox[0],
-            off_y: keen_hitbox[1],
+            off_y,
             facing: Facing::Right,
             on_ground: false,
             anim: 0,
             alive: true,
         };
-        World { player, actors, shots: Vec::new(), ammo: START_AMMO, prev_input: 0, spawn_x: x, spawn_y: y }
+        World { player, kind, actors, shots: Vec::new(), ammo: START_AMMO, prev_input: 0, spawn_x: x, spawn_y: y }
+    }
+
+    /// Seed carried-over ammo when entering a level.
+    pub fn set_ammo(&mut self, ammo: u32) {
+        self.ammo = ammo;
     }
 
     pub fn actors(&self) -> &[Actor] {
@@ -229,6 +264,9 @@ impl World {
 
     /// Advance one tick. Returns what the player touched.
     pub fn step(&mut self, input: u32, level: &Level, info: &[TileInfo]) -> StepEvents {
+        if self.kind == WorldKind::Map {
+            return self.map_step(input, level, info);
+        }
         let mut events = StepEvents::default();
 
         // --- player ---
@@ -294,6 +332,66 @@ impl World {
         }
         if events.died {
             self.respawn();
+        }
+        events
+    }
+
+    /// Overworld movement: free four-directional walking blocked by solid
+    /// tiles, no gravity. Pressing Up or Jump on a level entrance (info-plane
+    /// code 1..=16) chooses that level.
+    fn map_step(&mut self, input: u32, level: &Level, info: &[TileInfo]) -> StepEvents {
+        let mut events = StepEvents::default();
+        let left = input & input::LEFT != 0;
+        let right = input & input::RIGHT != 0;
+        let up = input & input::UP != 0;
+        let down = input & input::DOWN != 0;
+        let enter = (input & (input::UP | input::JUMP)) != 0
+            && (self.prev_input & (input::UP | input::JUMP)) == 0;
+        self.prev_input = input;
+
+        let p = &mut self.player;
+        let vx = match (left, right) {
+            (true, false) => -WALK_SPEED,
+            (false, true) => WALK_SPEED,
+            _ => 0.0,
+        };
+        let vy = match (up, down) {
+            (true, false) => -WALK_SPEED,
+            (false, true) => WALK_SPEED,
+            _ => 0.0,
+        };
+        if vx < 0.0 {
+            p.facing = Facing::Left;
+        } else if vx > 0.0 {
+            p.facing = Facing::Right;
+        }
+        p.vx = vx;
+        move_x(&mut p.x, p.y, &mut p.vx, p.w, p.h, vx, level, info);
+        p.vy = vy;
+        move_y(p.x, &mut p.y, &mut p.vy, p.w, p.h, vy, level, info);
+        p.on_ground = true; // keep the walking pose, never the jump pose
+        if vx != 0.0 || vy != 0.0 {
+            p.anim = p.anim.wrapping_add(1);
+        }
+
+        // A level entrance under Keen, chosen with Up/Jump.
+        if enter {
+            let x0 = (p.x / T).floor() as i32;
+            let x1 = ((p.x + p.w - 1.0) / T).floor() as i32;
+            let y0 = (p.y / T).floor() as i32;
+            let y1 = ((p.y + p.h - 1.0) / T).floor() as i32;
+            'find: for cy in y0..=y1 {
+                for cx in x0..=x1 {
+                    if cx < 0 || cy < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
+                        continue;
+                    }
+                    let code = level.objects[(cy as usize) * level.width + cx as usize];
+                    if (1..=16).contains(&code) {
+                        events.enter_level = Some(code as u8);
+                        break 'find;
+                    }
+                }
+            }
         }
         events
     }
@@ -674,6 +772,23 @@ mod tests {
     }
 
     #[test]
+    fn map_skips_enemies_and_enters_a_level() {
+        let level = make_level(|_, objects, width| {
+            objects[2 * width + 5] = 3; // a level-3 entrance just right of Keen
+            objects[5 * width + 6] = 1; // an enemy code — ignored on the map
+        });
+        let i = info();
+        let mut world = World::new_map(&level, &graphics());
+        assert!(world.actors().is_empty(), "the map spawns no enemies");
+        // Walk right onto the entrance (no gravity on the map), then press Up.
+        for _ in 0..6 {
+            world.step(input::RIGHT, &level, &i);
+        }
+        let e = world.step(input::UP, &level, &i);
+        assert_eq!(e.enter_level, Some(3));
+    }
+
+    #[test]
     fn shot_kills_enemy() {
         let level = make_level(|_, objects, width| {
             objects[5 * width + 6] = 1; // a Yorp just right of Keen
@@ -712,5 +827,54 @@ mod tests {
         assert!(a.on_ground);
         assert!((a.x - start).abs() > 1.0);
         assert!(a.y + a.h <= 6.0 * 16.0 + 0.01);
+    }
+}
+
+
+#[cfg(test)]
+mod map_reach {
+    use super::*;
+    use crate::formats::{find_tile_info, read_level, unpack_pklite};
+    fn gf(n: &str) -> Option<Vec<u8>> {
+        std::fs::read(format!("{}/../game/{n}", env!("CARGO_MANIFEST_DIR"))).ok()
+    }
+
+    /// The overworld must be traversable: a walkable path of non-solid tiles has
+    /// to connect Keen's start to the first level's entrance.
+    #[test]
+    fn level_one_is_reachable_on_the_map() {
+        let Some(exe) = gf("KEEN1.EXE") else { return };
+        let info = find_tile_info(&unpack_pklite(&exe).unwrap().image, 611).unwrap();
+        let m = read_level(&gf("LEVEL80.CK1").unwrap()).unwrap();
+        let (w, h) = (m.width, m.height);
+        let solid = |c: usize| {
+            let t = &info[m.tiles[c] as usize];
+            t.top != 0 || t.right != 0 || t.bottom != 0 || t.left != 0
+        };
+        let start = m.objects.iter().position(|&o| o == OBJECT_KEEN_START).unwrap();
+        let mut seen = vec![false; w * h];
+        let mut q = std::collections::VecDeque::new();
+        seen[start] = true;
+        q.push_back(start);
+        let mut reached = std::collections::BTreeSet::new();
+        while let Some(c) = q.pop_front() {
+            let o = m.objects[c];
+            if (1..=16).contains(&o) {
+                reached.insert(o);
+            }
+            let (x, y) = (c % w, c / w);
+            for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                    continue;
+                }
+                let nc = ny as usize * w + nx as usize;
+                if !seen[nc] && !solid(nc) {
+                    seen[nc] = true;
+                    q.push_back(nc);
+                }
+            }
+        }
+        assert!(reached.contains(&1), "level 1 must be reachable from the start: {reached:?}");
     }
 }
