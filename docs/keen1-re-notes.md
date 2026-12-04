@@ -1873,5 +1873,7 @@ and synced recordings of level 3 (114 frames up to Keen's death, all 14 objects)
 in god mode, 15 objects plus tank shots and splashes) match the port exactly, frame by frame, after four
 fixes the recordings exposed: the level-edge clamp tests the pre-move position (one-frame overshoot),
 the walk think starts the wind-up before steering as well as after, a fresh button 2 press stops Keen
-even without the pogo, and firing from the ground needs both buttons fresh.
+even without the pogo, and firing from the ground needs both buttons fresh. A pogo recording on level 9
+(356 frames, replayed with the double read) found a fifth: dismounting on the ground (40dd) leaves vx
+at 0, it does not restore the saved pogo speed.
 

@@ -1637,7 +1637,7 @@ impl World {
         if hit & HIT_CEILING != 0 {
             f.ev.sounds.push("BUMPHEADSND");
         }
-        if f.now.b2 && !f.prev.b2 && !f.now.b1 {
+        if f.now.b2 && !f.prev.b2 {
             o.think = Think::KeenAir;
         }
         if f.now.b1 && f.now.b2 {
@@ -1657,9 +1657,9 @@ impl World {
             o.vx = o.aux;
             f.ev.sounds.push("KEENJUMPSND");
         }
-        if f.now.b2 && !f.prev.b2 && !f.now.b1 {
+        // Dismounting leaves Keen at rest (unless he bounced this frame).
+        if f.now.b2 && !f.prev.b2 {
             o.think = Think::KeenWalk;
-            o.vx = o.aux;
         }
         if f.now.b1 && f.now.b2 {
             self.start_shoot(o);
@@ -2097,6 +2097,26 @@ mod tests {
         let x0 = s.keen().x;
         s.step(input::RIGHT | input::POGO);
         assert_eq!(s.keen().x - x0, 102, "accelerates again from rest");
+    }
+
+    #[test]
+    fn dismounting_the_pogo_on_the_ground_leaves_keen_at_rest() {
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.inv.pogo = true;
+        s.run(0, 4);
+        s.step(input::POGO);
+        s.run(input::RIGHT, 30); // bounce along to the right
+        while s.keen().think != Think::KeenPogoAir {
+            s.step(input::RIGHT);
+        }
+        while s.keen().think != Think::KeenPogoGround {
+            s.step(input::RIGHT);
+        }
+        s.step(input::RIGHT | input::POGO);
+        assert_eq!(s.keen().think, Think::KeenWalk);
+        let x0 = s.keen().x;
+        s.step(input::RIGHT | input::POGO);
+        assert_eq!(s.keen().x - x0, 102, "walks off from rest, as in DOSBox");
     }
 
     #[test]
