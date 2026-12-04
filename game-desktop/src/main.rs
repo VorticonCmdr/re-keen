@@ -27,23 +27,26 @@ fn main() {
     let dir = PathBuf::from(dir);
 
     let mut game = Game::new();
-    match load_files(&mut game, &dir) {
-        Ok(()) => match game.begin() {
-            Ok(()) => println!("Loaded game from {}", dir.display()),
-            Err(e) => eprintln!("Could not start the game ({e}); showing the test pattern."),
-        },
-        Err(e) => eprintln!("Could not read game files from {} ({e}); showing the test pattern.", dir.display()),
+    if let Err(e) = load_files(&mut game, &dir) {
+        eprintln!("Could not read game files from {} ({e}); showing the test pattern.", dir.display());
     }
 
-    // Headless self-check (no window): run a few ticks and report, so the native
-    // load/begin/tick path can be verified in CI or over a terminal.
+    // Headless self-check (no window): run the gameplay path and report, so the
+    // native load/begin/tick path can be verified in CI or over a terminal.
     if std::env::var_os("KEEN_HEADLESS").is_some() {
+        let _ = game.begin();
         for i in 0..90 {
             game.tick(if i > 30 { input::RIGHT } else { 0 });
         }
         let non_black = game.framebuffer().iter().filter(|&&c| c != 0).count();
         println!("headless: ticked 90 frames, non-black pixels = {non_black}, score = {}", game.score());
         return;
+    }
+
+    // Interactive: open on the title screen (Space starts).
+    match game.title() {
+        Ok(()) => println!("Loaded game from {}", dir.display()),
+        Err(e) => eprintln!("Could not start the game ({e}); showing the test pattern."),
     }
 
     let mut window = Window::new(

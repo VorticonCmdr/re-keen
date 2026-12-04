@@ -110,7 +110,9 @@ async function main() {
     image.data.set(freshFrame());
     ctx.putImageData(image, 0, 0);
     if (playing) {
-      if (game.won()) {
+      if (game.on_title()) {
+        status.textContent = 'Press Space to start.';
+      } else if (game.won()) {
         status.textContent = `You got all 4 ship parts and won! Score ${game.score()} — press Enter to play again.`;
       } else if (game.game_over()) {
         status.textContent = `Game over · Score ${game.score()} — press Enter to play again.`;
@@ -168,7 +170,7 @@ async function loadLevel(game) {
     if (!res.ok) throw new Error(`could not read ${actual}`);
     game.load_file(want, new Uint8Array(await res.arrayBuffer()));
   }
-  game.begin(); // throws with a message if decoding fails
+  game.title(); // show the title screen; Space starts. Throws if decoding fails.
 }
 
 async function startAudio(game) {

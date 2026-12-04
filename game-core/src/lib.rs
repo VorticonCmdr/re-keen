@@ -56,6 +56,8 @@ pub mod input {
 enum Mode {
     /// No level loaded yet; draws the diagnostic test pattern.
     Boot,
+    /// The title screen; waits for the start button.
+    Title,
     /// A level is loaded; renders the scrolling tile map.
     Playing,
 }
@@ -200,6 +202,14 @@ impl Game {
         Ok(())
     }
 
+    /// Decode assets and show the title screen. The shell calls this at
+    /// startup; pressing Space from the title calls [`begin`].
+    pub fn title(&mut self) -> Result<(), String> {
+        self.decode_assets()?;
+        self.mode = Mode::Title;
+        Ok(())
+    }
+
     pub fn begin(&mut self) -> Result<(), String> {
         self.decode_assets()?;
         self.score = 0;
@@ -270,10 +280,18 @@ impl Game {
     /// Advance the simulation one fixed step. The shell calls this as real time
     /// accumulates, so behaviour is identical everywhere regardless of frame rate.
     pub fn tick(&mut self, input: u32) {
+        let prev = self.input;
         self.input = input;
         self.tick = self.tick.wrapping_add(1);
         match self.mode {
             Mode::Boot => self.draw_test_pattern(),
+            Mode::Title => {
+                self.draw_title();
+                // Space/Jump starts the game.
+                if (input & input::JUMP != 0) && (prev & input::JUMP == 0) {
+                    let _ = self.begin();
+                }
+            }
             Mode::Playing => {
                 // At game over the world freezes until the shell restarts it.
                 if !self.game_over {
@@ -461,6 +479,11 @@ impl Game {
         self.on_map
     }
 
+    /// Whether the title screen is showing.
+    pub fn on_title(&self) -> bool {
+        matches!(self.mode, Mode::Title)
+    }
+
     /// The level currently being played (1..=16), or 0 on the map.
     pub fn current_level(&self) -> u32 {
         self.current_level as u32
@@ -642,6 +665,7 @@ impl Game {
                     }
                 }
             }
+            Mode::Title => out.fill(0.0), // silence on the title screen
             Mode::Playing => self.fill_sfx(out, sample_rate),
         }
     }
@@ -680,6 +704,27 @@ impl Game {
     /// Draw the step-1 diagnostic: the 16 EGA colours as vertical bars, a frame
     /// counter stripe, and a box that both moves with `tick` and nudges with
     /// input, so the whole host/core loop is visibly alive.
+    /// Render the title screen using the real Keen font.
+    fn draw_title(&mut self) {
+        // Blue background.
+        for b in self.framebuffer.iter_mut() {
+            *b = 1;
+        }
+        let Some(graphics) = self.graphics.as_ref() else { return };
+        let fonts = &graphics.fonts;
+        let fb: &mut [u8] = &mut self.framebuffer[..];
+        let centered = |text: &str, scale: i32| (WIDTH as i32 - text.len() as i32 * 8 * scale) / 2;
+
+        let title = "COMMANDER KEEN";
+        draw_text(fb, fonts, centered(title, 2), 36, title, 2, Some(15));
+        let sub = "MAROONED ON MARS";
+        draw_text(fb, fonts, centered(sub, 1), 64, sub, 1, Some(14));
+        let start = "PRESS SPACE TO START";
+        draw_text(fb, fonts, centered(start, 1), 112, start, 1, Some(15));
+        let keys = "ARROWS MOVE   SPACE JUMP   CTRL FIRE";
+        draw_text(fb, fonts, centered(keys, 1), 140, keys, 1, Some(7));
+    }
+
     fn draw_test_pattern(&mut self) {
         let fb = &mut self.framebuffer;
 
@@ -719,6 +764,35 @@ impl Game {
 }
 
 /// Composite a masked sprite onto the framebuffer at screen pixel (x, y).
+/// Draw `text` with the Keen font at (`x`, `y`), scaled by `scale`. Glyph index
+/// 0 is transparent; `color` overrides the glyph colour when given.
+fn draw_text(fb: &mut [u8], fonts: &[Vec<u8>], x: i32, y: i32, text: &str, scale: i32, color: Option<u8>) {
+    let mut cx = x;
+    for ch in text.bytes() {
+        if let Some(glyph) = fonts.get(ch as usize) {
+            for gy in 0..8usize {
+                for gx in 0..8usize {
+                    let px = glyph.get(gy * 8 + gx).copied().unwrap_or(0);
+                    if px == 0 {
+                        continue;
+                    }
+                    let c = color.unwrap_or(px);
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let ox = cx + gx as i32 * scale + sx;
+                            let oy = y + gy as i32 * scale + sy;
+                            if ox >= 0 && oy >= 0 && (ox as usize) < WIDTH && (oy as usize) < HEIGHT {
+                                fb[oy as usize * WIDTH + ox as usize] = c;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 8 * scale;
+    }
+}
+
 fn blit_sprite(fb: &mut [u8], sprite: &formats::Sprite, x: i32, y: i32) {
     for row in 0..sprite.height as i32 {
         let dy = y + row;

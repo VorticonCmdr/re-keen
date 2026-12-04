@@ -484,6 +484,8 @@ pub struct Graphics {
     pub header: EgaHeader,
     pub tiles: Vec<Vec<u8>>,
     pub sprites: Vec<Sprite>,
+    /// The 256 font glyphs, each 8x8 indexed pixels (0 = transparent).
+    pub fonts: Vec<Vec<u8>>,
 }
 
 impl Graphics {
@@ -518,6 +520,14 @@ pub fn read_graphics(ega_head: &[u8], ega_latch: &[u8], ega_sprit: &[u8]) -> Dec
         tiles.push(image.pixels);
     }
 
+    // Font glyphs: 8x8, planar like tiles, 8 bytes per glyph per plane.
+    let mut fonts = Vec::with_capacity(header.font_count);
+    for id in 0..header.font_count {
+        let image =
+            decode_planar(&latch, 8, 8, header.font_offset + id * 8, header.latch_plane, false)?;
+        fonts.push(image.pixels);
+    }
+
     let mut sprites = Vec::with_capacity(header.sprites.len());
     for spec in &header.sprites {
         let image = decode_planar(
@@ -538,7 +548,7 @@ pub fn read_graphics(ega_head: &[u8], ega_latch: &[u8], ega_sprit: &[u8]) -> Dec
         });
     }
 
-    Ok(Graphics { header, tiles, sprites })
+    Ok(Graphics { header, tiles, sprites, fonts })
 }
 
 // ---------------------------------------------------------------------------

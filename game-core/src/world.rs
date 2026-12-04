@@ -717,6 +717,7 @@ mod tests {
                 sprite("KEENWALKR1", 16, 24, [4.0, 1.0, 11.0, 23.0]),
                 sprite("YORPSTAND1", 16, 24, [4.0, 4.0, 11.0, 23.0]),
             ],
+            fonts: Vec::new(),
         }
     }
 

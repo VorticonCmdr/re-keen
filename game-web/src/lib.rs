@@ -60,6 +60,16 @@ impl WebGame {
         self.game.ammo()
     }
 
+    /// Decode assets and show the title screen.
+    pub fn title(&mut self) -> Result<(), String> {
+        self.game.title()
+    }
+
+    /// Whether the title screen is showing.
+    pub fn on_title(&self) -> bool {
+        self.game.on_title()
+    }
+
     /// Whether the player is on the overworld map.
     pub fn on_map(&self) -> bool {
         self.game.on_map()
