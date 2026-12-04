@@ -11,6 +11,7 @@
 //! and a playable Keen walks, jumps, collides and collects items in a scrolling
 //! level ([`world`]).
 
+mod finale;
 pub mod formats;
 mod front;
 pub mod screens;
@@ -123,6 +124,8 @@ enum Mode {
     Front(front::Screen),
     /// A prompt window over the screen it came from.
     Popup(Box<front::Popup>),
+    /// The ending.
+    Finale(Box<finale::Finale>),
     /// A level is loaded; renders the scrolling tile map.
     Playing,
     /// The status screen over the paused game; any key closes it.
@@ -203,6 +206,11 @@ pub struct Game {
     god: bool,
     /// The intro runs once per start.
     intro_done: bool,
+    /// The current screen is running under a fade-in.
+    fading_in: bool,
+    /// LEVEL80/LEVEL81 and FINALE.CK1 for the ending, decoded once.
+    finale_levels: Vec<(String, Level)>,
+    finale_picture: Option<Vec<u8>>,
     /// Vertical retraces (70 Hz) elapsed, for UI timing, in host ticks * 70.
     vbl_acc: u32,
     /// Tics spent in the current modal window.
@@ -276,6 +284,9 @@ impl Game {
             sound_on: true,
             god: false,
             intro_done: false,
+            fading_in: false,
+            finale_levels: Vec::new(),
+            finale_picture: None,
             vbl_acc: 0,
             modal_tics: 0,
             lives: START_LIVES,
@@ -532,14 +543,15 @@ impl Game {
             Fade::Out { frozen, vbls: v, next } => {
                 let v = v + vbls;
                 self.framebuffer.copy_from_slice(&frozen);
+                // Full, 8 retraces, darker, 8, darker still, 8, black.
                 let level = match v {
-                    0..=1 => 3,
-                    2..=9 => 2,
-                    10..=17 => 1,
+                    0..=7 => 3,
+                    8..=15 => 2,
+                    16..=23 => 1,
                     _ => 0,
                 };
                 screens::fade(&mut self.framebuffer[..], level);
-                if v >= 26 {
+                if v >= 24 {
                     self.mode = *next;
                     self.fade = Some(Fade::In { vbls: 0 });
                 } else {
@@ -547,14 +559,17 @@ impl Game {
                 }
             }
             Fade::In { vbls: v } => {
+                // A retrace, black for 8, dim for 8, then full.
                 let v = v + vbls;
+                self.fading_in = true;
                 self.mode_tick(input, input, tics, vbls, &[]);
+                self.fading_in = false;
                 screens::fade(&mut self.framebuffer[..], match v {
-                    0..=1 => 0,
-                    2..=9 => 1,
+                    0..=8 => 0,
+                    9..=16 => 1,
                     _ => 3,
                 });
-                if v < 10 && self.fade.is_none() {
+                if v < 17 && self.fade.is_none() {
                     self.fade = Some(Fade::In { vbls: v });
                 }
             }
@@ -573,6 +588,10 @@ impl Game {
                 let Mode::Front(screen) = std::mem::replace(&mut self.mode, Mode::Boot) else { unreachable!() };
                 self.front_tick(screen, input, prev, new_tics, new_vbls, keys);
             }
+            Mode::Finale(_) => {
+                let Mode::Finale(f) = std::mem::replace(&mut self.mode, Mode::Boot) else { unreachable!() };
+                self.finale_tick(f, new_tics, new_vbls);
+            }
             Mode::Popup(_) => {
                 let Mode::Popup(p) = std::mem::replace(&mut self.mode, Mode::Boot) else { unreachable!() };
                 self.popup_tick(p, input, prev, new_vbls, keys);
@@ -589,8 +608,12 @@ impl Game {
             Mode::KeensLeft { timer, released } => {
                 self.render_level();
                 self.draw_keens_left(timer);
-                // The original waits up to 60 retraces (about 0.86 s) or a key,
-                // then for every key to be released.
+                // After the fade-in the original waits up to 60 retraces
+                // (about 0.86 s) or a key, then for every key to be released.
+                if self.fading_in {
+                    self.mode = Mode::KeensLeft { timer: 0, released: false };
+                    return;
+                }
                 let pressed = input & !prev != 0;
                 let done = released || timer >= 51 || pressed;
                 self.mode = if done && input == 0 {
@@ -1043,6 +1066,13 @@ impl Game {
     /// Remaining raygun charges.
     pub fn ammo(&self) -> u32 {
         self.inv.ammo
+    }
+
+    /// Development hook: collect all ship parts and play the ending.
+    pub fn warp_finale(&mut self) {
+        self.inv.parts = [true; 4];
+        self.won = true;
+        self.start_finale();
     }
 
     /// Development hook: start level `n` (1..=16) directly, from the map.
@@ -1512,6 +1542,8 @@ mod tests {
         (0..60).for_each(|_| game.tick(0));
         assert!(game.on_menu());
         game.tick(input::STATUS); // NEW GAME starts straight away: no difficulty select
+        // The menu fades out (24 retraces) and the map in (17), Keens Left on it.
+        (0..40).for_each(|_| game.tick(0));
         assert!(game.on_map());
         assert!(game.on_keens_left(), "the Keens Left window opens over the map");
         assert_eq!((game.lives(), game.ammo(), game.score()), (4, 0, 0));
@@ -1644,6 +1676,54 @@ mod tests {
         game.begin().unwrap();
         game.mode = Mode::Playing;
         Some(game)
+    }
+
+    fn all_files_game() -> Option<Game> {
+        game_file("KEEN1.EXE")?;
+        let mut game = Game::new();
+        for e in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../game")).ok()? {
+            let e = e.ok()?;
+            let name = e.file_name().to_string_lossy().to_uppercase();
+            if name.ends_with(".CK1") || name == "KEEN1.EXE" {
+                game.load_file(&name, &std::fs::read(e.path()).ok()?);
+            }
+        }
+        Some(game)
+    }
+
+    #[test]
+    fn the_finale_plays_through_to_the_end_text() {
+        let Some(mut game) = all_files_game() else { return };
+        game.begin().unwrap();
+        game.warp_finale();
+        let mut ticks = 0;
+        while !game.on_viewer() && ticks < 9000 {
+            game.tick(0);
+            ticks += 1;
+        }
+        assert!(game.on_viewer(), "ENDTEXT follows the finale");
+        // About 2 minutes, as in the original.
+        assert!((7000..8500).contains(&ticks), "finale took {ticks} ticks");
+    }
+
+    #[test]
+    fn a_ranked_score_takes_a_name_and_writes_the_table() {
+        let Some(mut game) = all_files_game() else { return };
+        game.begin().unwrap();
+        game.score = 123_456;
+        game.end_game();
+        (0..30).for_each(|_| game.tick(0));
+        for c in b"Ada" {
+            game.key_down(Key::Char(*c));
+            game.tick(0);
+        }
+        game.key_down(Key::Enter);
+        game.tick(0);
+        let writes = game.take_writes();
+        let (name, bytes) = writes.iter().find(|(n, _)| n == "SCORES.CK1").expect("scores written");
+        assert_eq!(name, "SCORES.CK1");
+        let table = HighScores::parse(bytes).unwrap();
+        assert_eq!((table.entries[0].score, table.entries[0].name.as_str()), (123_456, "ADA"));
     }
 
     #[test]

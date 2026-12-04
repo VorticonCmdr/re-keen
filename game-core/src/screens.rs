@@ -31,6 +31,14 @@ pub mod ds {
     pub const DEFAULT_NAMES: [u16; 3] = [0x28f7, 0x2906, 0x2915];
     pub const PLACES: [u16; 7] = [0x2acb, 0x2ad2, 0x2ad9, 0x2ae0, 0x2ae7, 0x2aee, 0x2af5];
     pub const FINALE_MAP: [u16; 4] = [0x2bdc, 0x2c01, 0x2c24, 0x2c49];
+    pub const FINALE_HOME: [u16; 3] = [0x2c75, 0x2c8d, 0x2ca1];
+    pub const FINALE_HONEY: [u16; 3] = [0x2cb3, 0x2cc8, 0x2cdd];
+    pub const FINALE_BILLY: [u16; 4] = [0x2ce8, 0x2cff, 0x2d16, 0x2d2b];
+    pub const FINALE_AW_MOM: [u16; 2] = [0x2d38, 0x2d4a];
+    pub const FINALE_WELL: [u16; 3] = [0x2d54, 0x2d6c, 0x2d82];
+    pub const FINALE_OK_MOM: u16 = 0x2d9a;
+    pub const FINALE_GOODNIGHT: u16 = 0x2dae;
+    pub const FINALE_NO_SLEEP: [u16; 5] = [0x2dbf, 0x2dd6, 0x2def, 0x2e04, 0x2e1b];
     pub const TO_BE_CONTINUED: u16 = 0x2e2a;
     pub const GAMEOVER_SCORE: u16 = 0x2e3e;
     pub const CONGRATULATIONS: u16 = 0x2e4e;
@@ -251,6 +259,17 @@ pub struct ScoreEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HighScores {
     pub entries: Vec<ScoreEntry>,
+    /// The 13-byte name fields as stored. The original moves names down with
+    /// a string copy, so bytes after a shorter name's terminator survive.
+    raw: [[u8; 13]; 7],
+}
+
+/// A name zero-padded to its 13-byte field (at most 12 characters).
+fn name_field(name: &str) -> [u8; 13] {
+    let mut f = [0u8; 13];
+    let n = name.len().min(12);
+    f[..n].copy_from_slice(&name.as_bytes()[..n]);
+    f
 }
 
 impl HighScores {
@@ -263,9 +282,10 @@ impl HighScores {
     /// scores of 100 with the three default names in turn.
     pub fn default_table(strings: &Strings) -> HighScores {
         let names: Vec<String> = ds::DEFAULT_NAMES.iter().map(|&o| strings.get(o)).collect();
-        HighScores {
-            entries: (0..7).map(|i| ScoreEntry { score: 100, name: names[i % 3].clone(), ..ScoreEntry::default() }).collect(),
-        }
+        let entries: Vec<ScoreEntry> =
+            (0..7).map(|i| ScoreEntry { score: 100, name: names[i % 3].clone(), ..ScoreEntry::default() }).collect();
+        let raw = std::array::from_fn(|i| name_field(&entries[i].name));
+        HighScores { entries, raw }
     }
 
     pub fn parse(b: &[u8]) -> Option<HighScores> {
@@ -285,7 +305,8 @@ impl HighScores {
                 }
             })
             .collect();
-        Some(HighScores { entries })
+        let raw = std::array::from_fn(|i| b[0x70 + i * 13..0x70 + (i + 1) * 13].try_into().unwrap());
+        Some(HighScores { entries, raw })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -297,9 +318,10 @@ impl HighScores {
             }
             b[0x54 + i * 2..0x56 + i * 2].copy_from_slice(&e.extra[0].to_le_bytes());
             b[0x62 + i * 2..0x64 + i * 2].copy_from_slice(&e.extra[1].to_le_bytes());
-            let name = e.name.as_bytes();
-            let n = name.len().min(12);
-            b[0x70 + i * 13..0x70 + i * 13 + n].copy_from_slice(&name[..n]);
+            let field = &self.raw[i];
+            let stored = &field[..field.iter().position(|&c| c == 0).unwrap_or(13)];
+            let field = if stored == e.name.as_bytes() { *field } else { name_field(&e.name) };
+            b[0x70 + i * 13..0x70 + (i + 1) * 13].copy_from_slice(&field);
         }
         b
     }
@@ -311,6 +333,14 @@ impl HighScores {
 
     /// Insert at `rank`, shifting lower entries down.
     pub fn insert(&mut self, rank: usize, entry: ScoreEntry) {
+        for i in (rank + 1..7).rev() {
+            let src = self.raw[i - 1];
+            let len = src.iter().position(|&c| c == 0).map_or(13, |n| n + 1);
+            self.raw[i][..len].copy_from_slice(&src[..len]);
+        }
+        if rank < 7 {
+            self.raw[rank] = name_field(&entry.name);
+        }
         self.entries.insert(rank, entry);
         self.entries.truncate(7);
     }
@@ -389,8 +419,18 @@ mod tests {
         }
         let b = t.to_bytes();
         assert_eq!(b.len(), 204);
-        assert_eq!(HighScores::parse(&b).unwrap(), t);
+        let mut parsed = HighScores::parse(&b).unwrap();
+        assert_eq!(parsed.entries, t.entries);
         assert_eq!(t.rank(950), Some(1));
+        // Names move down with a string copy: "N0" copied over "LONGER"
+        // leaves that name's tail behind, as the original does.
+        parsed.entries[1].name = "LONGER".into();
+        let mut p2 = HighScores::parse(&parsed.to_bytes()).unwrap();
+        p2.insert(0, ScoreEntry { score: 2000, name: "AB".into(), ..ScoreEntry::default() });
+        let b2 = p2.to_bytes();
+        assert_eq!(&b2[0x70..0x70 + 13], b"AB\0\0\0\0\0\0\0\0\0\0\0");
+        assert_eq!(&b2[0x70 + 13..0x70 + 20], b"N0\0GER\0");
+        assert_eq!(&b2[0x70 + 26..0x70 + 33], b"LONGER\0");
         assert_eq!(t.rank(400), None);
         // Part flags: behaviour 11 at 0x1c, 13 at 0x46, 14 at 0x38.
         assert_eq!((b[0x1c], b[0x46 + 2], b[0x38]), (1, 1, 1));

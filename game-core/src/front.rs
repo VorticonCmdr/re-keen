@@ -323,7 +323,12 @@ impl Game {
                         MenuAction::Fade(mode) => self.fade_to(mode),
                         MenuAction::Now(mode) => self.mode = mode,
                         MenuAction::NewGame => {
-                            let _ = self.begin();
+                            // Fade the menu out, then the map in under Keens Left.
+                            let frozen = self.snapshot();
+                            if self.begin().is_ok() {
+                                let next = std::mem::replace(&mut self.mode, Mode::Boot);
+                                self.fade = Some(crate::Fade::Out { frozen, vbls: 0, next: Box::new(next) });
+                            }
                         }
                         MenuAction::Popup(kind, offs, w, h) => {
                             // The cursor is erased while a prompt is open.
@@ -431,10 +436,6 @@ impl Game {
         self.mode = Mode::Front(screen);
     }
 
-    /// The finale after the level that completes the ship (`FUN_823f`).
-    pub(crate) fn start_finale(&mut self) {
-        self.mode = self.open_end_text();
-    }
 
     /// Render a front screen from its state.
     pub(crate) fn draw_front(&mut self, screen: &mut Screen) {
@@ -575,6 +576,9 @@ impl Game {
     /// End the game: the game-over sequence, then the high scores and the title.
     pub(crate) fn end_game(&mut self) {
         self.game_over = true;
+        // FUN_8b87 snaps the scroll to whole tiles before drawing.
+        self.camera_x &= !15;
+        self.camera_y &= !15;
         self.render_level();
         self.mode = Mode::Front(Screen::GameOver(self.game_over_state()));
         self.play_sound("GAMEOVERSND");
@@ -600,7 +604,10 @@ impl Game {
                 }
                 for &k in keys {
                     match k {
-                        Key::Char(c) if (0x20..=0x7a).contains(&c) && g.name.len() < 12 => g.name.push(c as char),
+                        // The original reads scan codes: letters come out in capitals.
+                        Key::Char(c) if (0x20..=0x7a).contains(&c) && g.name.len() < 12 => {
+                            g.name.push(c.to_ascii_uppercase() as char)
+                        }
                         Key::Backspace => {
                             g.name.pop();
                         }
