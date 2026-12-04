@@ -75,6 +75,11 @@ fn main() {
         accumulator += now - last;
         last = now;
 
+        // Enter restarts once the game is over or won.
+        if window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No) && (game.game_over() || game.won()) {
+            let _ = game.restart();
+        }
+
         let bits = read_input(&window);
         let mut steps = 0;
         while accumulator >= TICK && steps < 8 {

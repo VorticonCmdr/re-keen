@@ -95,6 +95,21 @@ impl WebGame {
         self.game.won()
     }
 
+    /// Remaining lives.
+    pub fn lives(&self) -> i32 {
+        self.game.lives()
+    }
+
+    /// Whether the game is over (out of lives).
+    pub fn game_over(&self) -> bool {
+        self.game.game_over()
+    }
+
+    /// Restart the game from the map with everything reset.
+    pub fn restart(&mut self) -> Result<(), String> {
+        self.game.restart()
+    }
+
     /// Debug: player world x/y and camera x/y, as [px, py, camx, camy].
     pub fn debug_state(&self) -> Vec<f32> {
         self.game.debug_state()

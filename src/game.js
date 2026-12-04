@@ -70,6 +70,12 @@ async function main() {
   };
   window.addEventListener('keydown', onKey(true));
   window.addEventListener('keyup', onKey(false));
+  // Enter restarts once the game is over or won.
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Enter' && playing && (game.game_over() || game.won())) {
+      try { game.restart(); input = 0; } catch (err) { console.error('restart failed', err); }
+    }
+  });
 
   // --- fixed-timestep loop ----------------------------------------------
   let accumulator = 0;
@@ -88,13 +94,15 @@ async function main() {
     ctx.putImageData(image, 0, 0);
     if (playing) {
       if (game.won()) {
-        status.textContent = `You got all 4 ship parts and won! Score ${game.score()}.`;
+        status.textContent = `You got all 4 ship parts and won! Score ${game.score()} — press Enter to play again.`;
+      } else if (game.game_over()) {
+        status.textContent = `Game over · Score ${game.score()} — press Enter to play again.`;
       } else if (game.on_map()) {
-        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · Score ${game.score()} — ← ↑ → ↓ walk, ↑/Space enters a level.`;
+        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · ${game.lives()} lives · Score ${game.score()} — ← ↑ → ↓ walk, ↑/Space enters a level.`;
       } else {
         const n = String(game.current_level()).padStart(2, '0');
         const pogo = game.has_pogo() ? (game.pogo_active() ? ' · POGO' : ' · pogo (↓+Space)') : '';
-        status.textContent = `LEVEL${n} · Parts ${game.parts()}/4 · Score ${game.score()} · Ammo ${game.ammo()}${pogo} — ← → move, Space jumps, Ctrl fires.`;
+        status.textContent = `LEVEL${n} · ${game.lives()} lives · Parts ${game.parts()}/4 · Score ${game.score()} · Ammo ${game.ammo()}${pogo} — ← → move, Space jumps, Ctrl fires.`;
       }
     }
     requestAnimationFrame(loop);

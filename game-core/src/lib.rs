@@ -30,6 +30,10 @@ pub const HEIGHT: usize = 200;
 /// Pixels in one indexed framebuffer.
 pub const FRAME: usize = WIDTH * HEIGHT;
 
+/// Lives Keen starts the game with. (Approximate; the original's exact value
+/// lives in KEEN1.EXE and can be reverse-engineered later.)
+const START_LIVES: i32 = 4;
+
 /// The 16-colour EGA palette (RGB), identical to the asset viewer's `EGA_PALETTE`.
 pub const EGA_PALETTE: [[u8; 3]; 16] = [
     [0, 0, 0],       [0, 0, 170],     [0, 170, 0],     [0, 170, 170],
@@ -85,6 +89,9 @@ pub struct Game {
     has_pogo: bool,
     keys: [bool; 4],
     won: bool,
+    /// Remaining lives, and whether the game is over (0 lives).
+    lives: i32,
+    game_over: bool,
     /// PC-speaker effects and the one currently playing.
     sounds: Vec<Sound>,
     active_sound: Option<usize>,
@@ -130,6 +137,8 @@ impl Game {
             has_pogo: false,
             keys: [false; 4],
             won: false,
+            lives: START_LIVES,
+            game_over: false,
             sounds: Vec::new(),
             active_sound: None,
             active_priority: 0,
@@ -195,6 +204,8 @@ impl Game {
         self.has_pogo = false;
         self.keys = [false; 4];
         self.won = false;
+        self.lives = START_LIVES;
+        self.game_over = false;
         self.mode = Mode::Playing;
 
         if self.open_map().is_err() {
@@ -257,8 +268,11 @@ impl Game {
         match self.mode {
             Mode::Boot => self.draw_test_pattern(),
             Mode::Playing => {
-                self.step_world(input);
-                self.follow_camera();
+                // At game over the world freezes until the shell restarts it.
+                if !self.game_over {
+                    self.step_world(input);
+                    self.follow_camera();
+                }
                 self.render_level();
             }
         }
@@ -291,6 +305,11 @@ impl Game {
         }
         if events.died {
             self.play_sound("KEENDIESND");
+            self.lives -= 1;
+            if self.lives <= 0 {
+                self.lives = 0;
+                self.game_over = true;
+            }
         }
 
         // Apply pickups to score and inventory while still in the level.
@@ -470,6 +489,22 @@ impl Game {
         self.won
     }
 
+    /// Remaining lives.
+    pub fn lives(&self) -> i32 {
+        self.lives
+    }
+
+    /// Whether the game is over (out of lives).
+    pub fn game_over(&self) -> bool {
+        self.game_over
+    }
+
+    /// Restart the whole game from the map with everything reset. Re-decodes
+    /// from the already-loaded files; errors leave the current state untouched.
+    pub fn restart(&mut self) -> Result<(), String> {
+        self.begin()
+    }
+
     /// Remaining raygun ammo (carried between levels).
     pub fn ammo(&self) -> u32 {
         if self.on_map {
@@ -628,6 +663,8 @@ mod tests {
         game.begin().expect("begin");
         assert!(game.on_map(), "the game opens on the overworld map");
         assert_eq!(game.current_level(), 0);
+        assert_eq!(game.lives(), START_LIVES);
+        assert!(!game.game_over());
 
         game.enter_level(1).expect("enter level 1");
         assert!(!game.on_map());
@@ -638,6 +675,11 @@ mod tests {
         game.return_to_map();
         assert!(game.on_map());
         assert_eq!(game.levels_done(), 1, "the finished level is recorded");
+
+        game.restart().expect("restart");
+        assert!(game.on_map());
+        assert_eq!(game.levels_done(), 0, "restart clears progress");
+        assert_eq!(game.lives(), START_LIVES);
     }
 
     #[test]
