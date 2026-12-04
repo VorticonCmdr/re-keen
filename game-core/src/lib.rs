@@ -9,6 +9,8 @@
 //! Step 1 scope: a test pattern and a tone, to prove the host/core boundary end
 //! to end. Decoders, tile rendering, input and entities land in later steps.
 
+pub mod formats;
+
 /// Native EGA screen size. The shell scales this buffer; it never shares GPU code.
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 200;
