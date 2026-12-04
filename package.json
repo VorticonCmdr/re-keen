@@ -7,7 +7,9 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "node --test"
+    "test": "node --test",
+    "wasm": "wasm-pack build game-web --target web",
+    "wasm:dev": "wasm-pack build game-web --target web --dev"
   },
   "devDependencies": {
     "vite": "^8.3.2"

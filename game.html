@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Commander Keen 1 — game</title>
+  <link rel="stylesheet" href="./src/game.css">
+</head>
+<body>
+  <h1>Commander Keen 1 <span class="tag">web shell · step 1</span></h1>
+  <canvas id="screen" width="320" height="200" aria-label="Game screen"></canvas>
+  <div class="controls">
+    <button id="audio" type="button">Enable sound</button>
+    <span id="status" role="status">Loading core…</span>
+  </div>
+  <p class="hint">
+    Arrow keys move the box; Space (jump) turns it yellow — the core reads the
+    host input bitfield. The scene is a test pattern: all 16 EGA colours, a
+    marching line, and the moving box, proving the host/core loop end to end.
+  </p>
+  <script type="module" src="./src/game.js"></script>
+</body>
+</html>

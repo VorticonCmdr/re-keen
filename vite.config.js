@@ -40,7 +40,7 @@ export default defineConfig({
   plugins: [localGameFiles()],
   build: {
     rollupOptions: {
-      input: { index: resolve('index.html'), viewer: resolve('viewer.html') },
+      input: { index: resolve('index.html'), viewer: resolve('viewer.html'), game: resolve('game.html') },
     },
   },
 });

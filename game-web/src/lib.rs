@@ -1,0 +1,74 @@
+//! wasm-bindgen wrapper: the thin web shell boundary around `game-core`.
+//!
+//! The browser (`src/game.js`) drives the loop with `requestAnimationFrame`,
+//! blits the framebuffer with `putImageData`, and pulls audio for an
+//! `AudioWorklet`. This wrapper converts the core's indexed framebuffer to RGBA
+//! once per tick into a buffer that lives in wasm linear memory, so JS can view
+//! it zero-copy via `frame_ptr`/`frame_len`.
+
+use game_core::{Game, EGA_PALETTE, HEIGHT, WIDTH};
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+pub struct WebGame {
+    game: Game,
+    /// RGBA output, `WIDTH * HEIGHT * 4` bytes, refreshed each `tick`.
+    rgba: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl WebGame {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> WebGame {
+        WebGame {
+            game: Game::new(),
+            rgba: vec![0u8; WIDTH * HEIGHT * 4],
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        WIDTH
+    }
+
+    pub fn height(&self) -> usize {
+        HEIGHT
+    }
+
+    /// Advance one fixed step with the host's input bitfield, then expand the
+    /// indexed framebuffer into the RGBA buffer for presentation.
+    pub fn tick(&mut self, input: u32) {
+        self.game.tick(input);
+        for (pixel, &index) in self.game.framebuffer().iter().enumerate() {
+            let [r, g, b] = EGA_PALETTE[(index & 0x0f) as usize];
+            let o = pixel * 4;
+            self.rgba[o] = r;
+            self.rgba[o + 1] = g;
+            self.rgba[o + 2] = b;
+            self.rgba[o + 3] = 255;
+        }
+    }
+
+    /// Pointer to the RGBA buffer inside wasm memory. JS wraps it in a
+    /// `Uint8ClampedArray` over `memory.buffer` for `putImageData`.
+    pub fn frame_ptr(&self) -> *const u8 {
+        self.rgba.as_ptr()
+    }
+
+    pub fn frame_len(&self) -> usize {
+        self.rgba.len()
+    }
+
+    /// Generate the next `frames` mono audio samples at `sample_rate` Hz.
+    /// Returned as a `Float32Array` the shell hands to its `AudioWorklet`.
+    pub fn fill_audio(&mut self, frames: usize, sample_rate: u32) -> Vec<f32> {
+        let mut out = vec![0.0f32; frames];
+        self.game.fill_audio(&mut out, sample_rate);
+        out
+    }
+}
+
+impl Default for WebGame {
+    fn default() -> Self {
+        Self::new()
+    }
+}

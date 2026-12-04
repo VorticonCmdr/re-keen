@@ -1,0 +1,12 @@
+[package]
+name = "game-web"
+version = "0.1.0"
+edition = "2021"
+description = "wasm-bindgen web shell wrapper around game-core, loaded by game.html."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+game-core = { path = "../game-core" }
+wasm-bindgen = "0.2"
