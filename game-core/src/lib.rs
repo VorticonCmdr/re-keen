@@ -412,7 +412,12 @@ impl Game {
                 // At game over the world freezes until the shell restarts it.
                 if !self.game_over {
                     self.step_world(input);
-                    self.follow_camera();
+                    // Hold the camera still during the death leap so Keen is
+                    // seen tumbling off the bottom of the frozen view.
+                    let dying = self.world.as_ref().is_some_and(|w| w.is_dying());
+                    if !dying {
+                        self.follow_camera();
+                    }
                 }
                 self.render_level();
             }
@@ -452,8 +457,11 @@ impl Game {
         } else if events.hit_wall {
             self.play_sound("SHOTHIT");
         }
+        if events.death_started {
+            self.play_sound("KEENDIESND"); // at the start of the death leap
+        }
         if events.died {
-            self.play_sound("KEENDIESND");
+            // Fired when the death leap finishes: now the life is lost.
             self.lives -= 1;
             if self.lives <= 0 {
                 self.lives = 0;

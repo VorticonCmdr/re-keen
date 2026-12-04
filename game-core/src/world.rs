@@ -25,6 +25,8 @@ const POGO_VELOCITY: f32 = -8.5; // a plain pogo bounce, higher than a jump
 const POGO_HIGH: f32 = -11.0; // holding Jump bounces higher still
 const SHOT_SPEED: f32 = 6.0;
 const START_AMMO: u32 = 5;
+const DEATH_JUMP: f32 = -8.0; // the upward kick of Keen's death leap
+const DEATH_FALL: f32 = 200.0; // fall this far below the death point, then respawn
 
 const T: f32 = TILE as f32;
 const EPS: f32 = 0.001;
@@ -219,6 +221,8 @@ pub struct StepEvents {
     pub fired: bool,
     pub hit_enemy: bool,
     pub hit_wall: bool,
+    /// Keen's death leap just began (play the death sound once).
+    pub death_started: bool,
     /// On the overworld map: the level the player just chose to enter (1..=16).
     pub enter_level: Option<u8>,
     /// Level cells of keycard doors just opened (to clear from the tile map).
@@ -234,6 +238,11 @@ pub struct World {
     shots: Vec<Shot>,
     /// Bolts fired by Tank Robots; lethal to Keen.
     enemy_shots: Vec<Shot>,
+    /// While true, Keen is in his death leap (no control, no collision); the
+    /// life is lost only when the leap carries him off-screen.
+    dying: bool,
+    /// The y Keen died at, so the leap can fall a full screen below it.
+    death_y0: f32,
     ammo: u32,
     has_pogo: bool,
     pogo: bool,
@@ -344,6 +353,8 @@ impl World {
             actors,
             shots: Vec::new(),
             enemy_shots: Vec::new(),
+            dying: false,
+            death_y0: 0.0,
             ammo: START_AMMO,
             has_pogo: false,
             pogo: false,
@@ -390,6 +401,21 @@ impl World {
             return self.map_step(input, level, info);
         }
         let mut events = StepEvents::default();
+
+        // Keen's death leap: he kicks up, then falls (no control, no collision,
+        // the rest of the world frozen) until he drops a screen below where he
+        // died, at which point the life is lost and he respawns.
+        if self.dying {
+            self.player.vy = (self.player.vy + GRAVITY).min(MAX_FALL);
+            self.player.y += self.player.vy;
+            self.player.anim = self.player.anim.wrapping_add(1);
+            if self.player.y - self.death_y0 > DEATH_FALL {
+                self.dying = false;
+                self.respawn();
+                events.died = true;
+            }
+            return events;
+        }
 
         // --- player ---
         let left = input & input::LEFT != 0;
@@ -505,7 +531,15 @@ impl World {
             move_x(&mut p.x, p.y, &mut v, p.w, p.h, push, level, info);
         }
         if events.died {
-            self.respawn();
+            // Don't die instantly: start the death leap. The life is lost when
+            // the leap finishes (handled at the top of the next steps).
+            self.dying = true;
+            self.death_y0 = self.player.y;
+            self.player.vx = 0.0;
+            self.player.vy = DEATH_JUMP;
+            self.player.on_ground = false;
+            events.death_started = true;
+            events.died = false;
         }
         events
     }
@@ -646,8 +680,17 @@ impl World {
         self.enemy_shots.clear();
     }
 
+    /// Whether Keen is mid death-leap (the shell freezes the camera).
+    pub fn is_dying(&self) -> bool {
+        self.dying
+    }
+
     pub fn sprite_name(&self) -> String {
         let p = &self.player;
+        if self.dying {
+            // Keen's two-frame "shocked and falling" death pose.
+            return format!("KEENISDEAD{}", (p.anim / 6) % 2 + 1);
+        }
         let dir = match p.facing {
             Facing::Right => 'R',
             Facing::Left => 'L',
@@ -1138,20 +1181,59 @@ mod tests {
     #[test]
     fn deadly_tile_kills_and_respawns() {
         let level = make_level(|tiles, _, width| {
-            tiles[3 * width + 4] = 2; // deadly tile under spawn
+            tiles[5 * width + 7] = 2; // a deadly tile on Keen's walking path
         });
         let mut i = info();
         i.push(TileInfo { frames: 1, behaviour: 1, top: 0, right: 0, bottom: 0, left: 0 });
         let mut world = World::new(&level, &graphics());
         let spawn = (world.player.x, world.player.y);
-        let mut died = false;
-        for _ in 0..10 {
-            if world.step(0, &level, &i, [false; 4]).died {
+        let (mut started, mut died) = (false, false);
+        for _ in 0..200 {
+            let e = world.step(input::RIGHT, &level, &i, [false; 4]);
+            if e.death_started {
+                started = true;
+            }
+            if e.died {
                 died = true;
+                break; // respawn has just happened
             }
         }
-        assert!(died);
-        assert_eq!((world.player.x, world.player.y), spawn); // respawned
+        assert!(started, "touching the deadly tile starts the death leap");
+        assert!(died, "the life is lost once the leap finishes");
+        assert_eq!((world.player.x, world.player.y), spawn, "Keen respawns at the start");
+    }
+
+    #[test]
+    fn death_leap_defers_the_life_loss_and_carries_keen_off_screen() {
+        let level = make_level(|tiles, _, width| {
+            tiles[5 * width + 7] = 2; // deadly tile to walk into
+        });
+        let mut i = info();
+        i.push(TileInfo { frames: 1, behaviour: 1, top: 0, right: 0, bottom: 0, left: 0 });
+        let mut world = World::new(&level, &graphics());
+        // Walk into the hazard; the frame it bites, the leap starts but no life
+        // is lost yet, and Keen is launched upward.
+        let mut start_tick = None;
+        for t in 0..60 {
+            let e = world.step(input::RIGHT, &level, &i, [false; 4]);
+            if e.death_started {
+                assert!(!e.died, "the life is not lost on the first frame");
+                assert!(world.is_dying());
+                assert!(world.player.vy < 0.0, "the death leap kicks Keen upward");
+                start_tick = Some(t);
+                break;
+            }
+        }
+        let start_tick = start_tick.expect("Keen reaches the hazard and dies");
+        // The leap falls well below where it began before the life is counted.
+        let mut died_tick = None;
+        for t in (start_tick + 1)..(start_tick + 200) {
+            if world.step(input::RIGHT, &level, &i, [false; 4]).died {
+                died_tick = Some(t);
+                break;
+            }
+        }
+        assert!(died_tick.unwrap() > start_tick + 5, "the leap plays out over several frames");
     }
 
     #[test]
