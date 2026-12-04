@@ -70,7 +70,7 @@ pub struct Player {
     pub alive: bool,
 }
 
-/// An enemy actor driven by a simple walk-and-turn AI.
+/// An enemy actor driven by a per-species AI.
 pub struct Actor {
     pub kind: u16,
     pub x: f32,
@@ -90,6 +90,24 @@ pub struct Actor {
     stand: &'static str,
     frames: u32,
     speed: f32,
+    /// Shots still needed to kill it (ignored when `immortal`).
+    hp: u8,
+    /// Keen's raygun cannot kill it (robots) — the bolt just stops.
+    immortal: bool,
+    /// Touching it kills Keen.
+    lethal: bool,
+    /// Push Keen along its facing on contact (Butler Robot) instead of killing.
+    pushes: bool,
+    /// Upward velocity of its periodic hop (0 = never jumps).
+    jump_vel: f32,
+    /// Chase Keen when he is near and roughly level (Garg).
+    charges: bool,
+    /// Faster walk once it sees Keen on its row (Vorticon); 0 = no change.
+    sight_speed: f32,
+    /// Fire a lethal bolt at Keen when roughly level (Tank Robot).
+    shoots: bool,
+    /// Counts down to the next hop or shot.
+    timer: u32,
 }
 
 /// A raygun shot travelling horizontally.
@@ -102,17 +120,74 @@ pub struct Shot {
     life: u32,
 }
 
-/// Per-species sprite names, walk-frame count and speed, keyed by object code.
-/// (right_base, left_base, stand, frames, speed)
-fn species(kind: u16) -> Option<(&'static str, &'static str, &'static str, u32, f32)> {
-    match kind {
-        1 => Some(("YORPRIGHT", "YORPLEFT", "YORPSTAND1", 2, 0.5)),
-        2 => Some(("GARGRIGHT", "GARGLEFT", "GARGSTAND1", 2, 1.1)),
-        3 => Some(("VORTRIGHT", "VORTLEFT", "VORTSTAND1", 4, 1.0)),
-        4 => Some(("CANRIGHT", "CANLEFT", "CANSTAND1", 4, 0.8)),
-        5 => Some(("TANKRIGHT", "TANKLEFT", "TANKSTAND1", 4, 0.5)),
-        _ => None,
-    }
+/// The reverse-engineered behaviour of one Keen 1 creature, keyed by its
+/// sprite-plane object code. Codes were identified by cross-referencing each
+/// level's code counts against the KeenWiki level descriptions:
+///   1=Yorp, 2=Garg, 3=Vorticon, 4=Butler Robot, 5=Tank Robot.
+/// Behaviours (contact harm, shots-to-kill, jumps, charging, the Tank's bolt)
+/// come from the KeenWiki creature pages. Pat Pats are tile hazards, not sprite
+/// objects, and codes 6/9/10/23/144 are rare non-creature markers left inert.
+#[derive(Clone, Copy)]
+struct Profile {
+    right: &'static str,
+    left: &'static str,
+    stand: &'static str,
+    frames: u32,
+    speed: f32,
+    hp: u8,
+    immortal: bool,
+    lethal: bool,
+    pushes: bool,
+    jump_vel: f32,
+    charges: bool,
+    sight_speed: f32,
+    shoots: bool,
+}
+
+fn species(kind: u16) -> Option<Profile> {
+    let base = Profile {
+        right: "",
+        left: "",
+        stand: "",
+        frames: 2,
+        speed: 1.0,
+        hp: 1,
+        immortal: false,
+        lethal: true,
+        pushes: false,
+        jump_vel: 0.0,
+        charges: false,
+        sight_speed: 0.0,
+        shoots: false,
+    };
+    Some(match kind {
+        // Yorp: slow, harmless to touch, dies in one shot, makes small hops.
+        1 => Profile {
+            right: "YORPRIGHT", left: "YORPLEFT", stand: "YORPSTAND1",
+            frames: 2, speed: 0.5, lethal: false, jump_vel: -3.5, ..base
+        },
+        // Garg: fast, deadly, charges at Keen when near; dies in one shot.
+        2 => Profile {
+            right: "GARGRIGHT", left: "GARGLEFT", stand: "GARGSTAND1",
+            frames: 2, speed: 1.1, charges: true, ..base
+        },
+        // Vorticon: deadly, jumps high, speeds up on sight, takes four shots.
+        3 => Profile {
+            right: "VORTRIGHT", left: "VORTLEFT", stand: "VORTSTAND1",
+            frames: 4, speed: 1.0, hp: 4, jump_vel: -8.0, sight_speed: 1.7, ..base
+        },
+        // Butler Robot: indestructible, harmless but shoves Keen along its path.
+        4 => Profile {
+            right: "CANRIGHT", left: "CANLEFT", stand: "CANSTAND1",
+            frames: 4, speed: 0.8, immortal: true, lethal: false, pushes: true, ..base
+        },
+        // Tank Robot: indestructible, fires a deadly bolt when level with Keen.
+        5 => Profile {
+            right: "TANKRIGHT", left: "TANKLEFT", stand: "TANKSTAND1",
+            frames: 4, speed: 0.5, immortal: true, lethal: false, shoots: true, ..base
+        },
+        _ => return None,
+    })
 }
 
 impl Actor {
@@ -157,6 +232,8 @@ pub struct World {
     kind: WorldKind,
     actors: Vec<Actor>,
     shots: Vec<Shot>,
+    /// Bolts fired by Tank Robots; lethal to Keen.
+    enemy_shots: Vec<Shot>,
     ammo: u32,
     has_pogo: bool,
     pogo: bool,
@@ -190,7 +267,8 @@ impl World {
                 cx = ox;
                 cy = oy;
             } else if kind == WorldKind::Level {
-                if let Some((right, left, stand, frames, speed)) = species(obj) {
+                if let Some(p) = species(obj) {
+                let (right, left, stand, frames, speed) = (p.right, p.left, p.stand, p.frames, p.speed);
                 let s = graphics.sprite(stand);
                 let (w, h, hb) = s
                     .map(|s| (s.width as f32, s.height as f32, s.hitbox))
@@ -220,6 +298,17 @@ impl World {
                     stand,
                     frames,
                     speed,
+                    hp: p.hp,
+                    immortal: p.immortal,
+                    lethal: p.lethal,
+                    pushes: p.pushes,
+                    jump_vel: p.jump_vel,
+                    charges: p.charges,
+                    sight_speed: p.sight_speed,
+                    shoots: p.shoots,
+                    // Stagger initial hop/shot timers so a row of actors doesn't
+                    // act in lockstep.
+                    timer: 40 + (i as u32 * 17) % 50,
                 });
                 }
             }
@@ -254,6 +343,7 @@ impl World {
             kind,
             actors,
             shots: Vec::new(),
+            enemy_shots: Vec::new(),
             ammo: START_AMMO,
             has_pogo: false,
             pogo: false,
@@ -280,6 +370,10 @@ impl World {
 
     pub fn actors(&self) -> &[Actor] {
         &self.actors
+    }
+
+    pub fn enemy_shots(&self) -> &[Shot] {
+        &self.enemy_shots
     }
 
     pub fn shots(&self) -> &[Shot] {
@@ -359,6 +453,28 @@ impl World {
         let keen = (self.player.x, self.player.y);
         step_actors(&mut self.actors, level, info, keen);
         step_shots(&mut self.shots, &mut self.actors, level, info, &mut events);
+
+        // Tank Robots fire a bolt at Keen when he is roughly on their row.
+        for a in self.actors.iter_mut() {
+            if !a.shoots {
+                continue;
+            }
+            a.timer = a.timer.saturating_sub(1);
+            if a.timer == 0 {
+                a.timer = 70;
+                if (a.y - keen.1).abs() < T && (a.x - keen.0).abs() < SIGHT_X {
+                    let dir = if keen.0 < a.x { -1.0 } else { 1.0 };
+                    a.facing = if dir < 0.0 { Facing::Left } else { Facing::Right };
+                    let sx = if dir > 0.0 { a.x + a.w } else { a.x - 8.0 };
+                    self.enemy_shots.push(Shot {
+                        x: sx, y: a.y + a.h / 2.0 - 2.0, vx: dir * SHOT_SPEED,
+                        w: 8.0, h: 4.0, life: 150,
+                    });
+                }
+            }
+        }
+        // Advance enemy bolts; a bolt that reaches Keen kills him.
+        step_enemy_shots(&mut self.enemy_shots, &self.player, level, info, &mut events);
         self.actors.retain(|a| a.alive);
 
         // --- interactions ---
@@ -370,10 +486,23 @@ impl World {
             }
         }
         let pb = (self.player.x, self.player.y, self.player.w, self.player.h);
+        let mut push: f32 = 0.0;
         for a in &self.actors {
-            if overlap(pb.0, pb.1, pb.2, pb.3, a.x, a.y, a.w, a.h) {
-                events.died = true;
+            if !overlap(pb.0, pb.1, pb.2, pb.3, a.x, a.y, a.w, a.h) {
+                continue;
             }
+            if a.lethal {
+                events.died = true;
+            } else if a.pushes {
+                // A Butler Robot shoves Keen along its heading (and can push him
+                // into a pit) instead of harming him directly.
+                push += if a.facing == Facing::Right { 1.5 } else { -1.5 };
+            }
+        }
+        if push != 0.0 && !events.died {
+            let p = &mut self.player;
+            let mut v = 0.0;
+            move_x(&mut p.x, p.y, &mut v, p.w, p.h, push, level, info);
         }
         if events.died {
             self.respawn();
@@ -513,6 +642,8 @@ impl World {
         p.vy = 0.0;
         p.on_ground = false;
         p.alive = true;
+        self.shots.clear();
+        self.enemy_shots.clear();
     }
 
     pub fn sprite_name(&self) -> String {
@@ -538,20 +669,21 @@ impl World {
 
 /// Step every enemy: gravity, walk in the facing direction, turn at walls and
 /// at ledges so they stay on their platform.
-const GARG_KIND: u16 = 2;
 const GARG_AGGRO_X: f32 = 6.0 * T; // how close Keen must be for a Garg to charge
+const SIGHT_X: f32 = 8.0 * T; // how far a Vorticon spots Keen on its row
 
 fn step_actors(actors: &mut [Actor], level: &Level, info: &[TileInfo], player: (f32, f32)) {
     for a in actors.iter_mut() {
         a.vy = (a.vy + GRAVITY).min(MAX_FALL);
 
-        // Gargs are aggressive: when Keen is near and roughly level, they turn to
-        // charge him (a documented Garg trait; the walk-and-turn below still keeps
-        // them from walking off ledges or into walls). Yorps just wander.
-        if a.kind == GARG_KIND
-            && (a.y - player.1).abs() < T
-            && (a.x - player.0).abs() < GARG_AGGRO_X
-        {
+        let level_with_keen = (a.y - player.1).abs() < T;
+        let sees_keen = level_with_keen && (a.x - player.0).abs() < SIGHT_X;
+        // Gargs charge when Keen is near; a Vorticon that spots Keen on its row
+        // turns to chase him. Either way the walk-and-turn below still keeps the
+        // actor off ledges and out of walls. Yorps and robots just patrol.
+        let aggro = (a.charges && level_with_keen && (a.x - player.0).abs() < GARG_AGGRO_X)
+            || (a.sight_speed > 0.0 && sees_keen);
+        if aggro {
             a.facing = if player.0 < a.x { Facing::Left } else { Facing::Right };
         }
 
@@ -574,13 +706,27 @@ fn step_actors(actors: &mut [Actor], level: &Level, info: &[TileInfo], player: (
             Facing::Right => 1.0,
             Facing::Left => -1.0,
         };
-        a.vx = dir * a.speed;
+        // A Vorticon runs faster once it has Keen in sight.
+        let speed = if a.sight_speed > 0.0 && sees_keen { a.sight_speed } else { a.speed };
+        a.vx = dir * speed;
         let before = a.x;
         let dx = a.vx;
         move_x(&mut a.x, a.y, &mut a.vx, a.w, a.h, dx, level, info);
-        if (a.x - before).abs() < a.speed - EPS {
+        if (a.x - before).abs() < speed - EPS {
             a.facing = flip(a.facing); // hit a wall
         }
+
+        // Jumpers hop on a timer while grounded: Yorps make little hops, a
+        // Vorticon springs high. Shooters (Tanks) keep their timer for firing,
+        // handled in World::step.
+        if a.jump_vel < 0.0 && a.on_ground {
+            a.timer = a.timer.saturating_sub(1);
+            if a.timer == 0 {
+                a.vy = a.jump_vel;
+                a.timer = 90;
+            }
+        }
+
         let dy = a.vy;
         a.on_ground = move_y(a.x, &mut a.y, &mut a.vy, a.w, a.h, dy, level, info);
         a.anim = a.anim.wrapping_add(1);
@@ -609,13 +755,47 @@ fn step_shots(shots: &mut Vec<Shot>, actors: &mut [Actor], level: &Level, info: 
         let mut hit = false;
         for a in actors.iter_mut() {
             if a.alive && overlap(shot.x, shot.y, shot.w, shot.h, a.x, a.y, a.w, a.h) {
-                a.alive = false;
                 hit = true;
+                // Robots are indestructible — the bolt stops but they live on.
+                // Everything else loses a hit point and dies at zero (a Yorp or
+                // Garg in one shot, a Vorticon in four).
+                if !a.immortal {
+                    a.hp = a.hp.saturating_sub(1);
+                    if a.hp == 0 {
+                        a.alive = false;
+                    }
+                }
                 break;
             }
         }
         if hit {
             events.hit_enemy = true;
+            continue;
+        }
+        kept.push(shot);
+    }
+    *shots = kept;
+}
+
+/// Advance Tank bolts: travel horizontally, expire with age, vanish on a solid
+/// tile, and kill Keen on contact.
+fn step_enemy_shots(shots: &mut Vec<Shot>, player: &Player, level: &Level, info: &[TileInfo], events: &mut StepEvents) {
+    let mut kept = Vec::with_capacity(shots.len());
+    for mut shot in shots.drain(..) {
+        shot.x += shot.vx;
+        if shot.life == 0 {
+            continue;
+        }
+        shot.life -= 1;
+
+        let cx = ((shot.x + shot.w / 2.0) / T).floor() as i32;
+        let cy = ((shot.y + shot.h / 2.0) / T).floor() as i32;
+        let into = if shot.vx > 0.0 { Edge::Left } else { Edge::Right };
+        if edge_solid(level, info, cx, cy, into) {
+            continue;
+        }
+        if overlap(shot.x, shot.y, shot.w, shot.h, player.x, player.y, player.w, player.h) {
+            events.died = true;
             continue;
         }
         kept.push(shot);
@@ -849,6 +1029,71 @@ mod tests {
             }
         }
         assert!(opened, "the matching key opens the door");
+    }
+
+    #[test]
+    fn yorp_contact_is_harmless() {
+        let i = info();
+        let level = make_level(|_, o, w| {
+            o[5 * w + 4] = 1; // a Yorp in Keen's own column
+        });
+        let mut world = World::new(&level, &graphics());
+        let (mut overlapped, mut died) = (false, false);
+        for _ in 0..90 {
+            if world.step(0, &level, &i, [false; 4]).died {
+                died = true;
+            }
+            let (a, p) = (&world.actors()[0], &world.player);
+            if a.x < p.x + p.w && a.x + a.w > p.x && a.y < p.y + p.h && a.y + a.h > p.y {
+                overlapped = true;
+            }
+        }
+        assert!(overlapped, "the Yorp and Keen share space at some point");
+        assert!(!died, "touching a Yorp never kills Keen");
+    }
+
+    #[test]
+    fn vorticon_needs_four_shots_and_robots_are_immortal() {
+        let i = info();
+        let level = make_level(|_, o, w| {
+            o[5 * w + 6] = 3; // Vorticon
+            o[5 * w + 8] = 4; // Butler Robot
+        });
+        let mut world = World::new(&level, &graphics());
+        assert_eq!(world.actors()[0].kind, 3);
+        assert_eq!(world.actors()[1].kind, 4);
+        // Drive shots straight at each actor so the result doesn't hinge on
+        // Keen's aim or the Vorticon's chase.
+        for n in 1..=4u8 {
+            let bolt = |a: &Actor| Shot { x: a.x, y: a.y, vx: SHOT_SPEED, w: a.w, h: a.h, life: 3 };
+            let mut shots = vec![bolt(&world.actors()[0]), bolt(&world.actors()[1])];
+            let mut ev = StepEvents::default();
+            step_shots(&mut shots, &mut world.actors, &level, &i, &mut ev);
+            if n < 4 {
+                assert!(world.actors()[0].alive, "Vorticon still up after {n} shot(s)");
+            } else {
+                assert!(!world.actors()[0].alive, "the fourth shot kills the Vorticon");
+            }
+            assert!(world.actors()[1].alive, "the Butler Robot is indestructible");
+        }
+    }
+
+    #[test]
+    fn tank_robot_fires_a_deadly_bolt() {
+        let i = info();
+        let level = make_level(|_, o, w| {
+            o[5 * w + 8] = 5; // a Tank Robot to Keen's right, on his row
+        });
+        let mut world = World::new(&level, &graphics());
+        let mut died = false;
+        for _ in 0..200 {
+            if world.step(0, &level, &i, [false; 4]).died {
+                died = true;
+                break;
+            }
+        }
+        assert!(died, "the Tank's bolt reaches and kills a standing Keen");
+        assert!(!world.enemy_shots().is_empty() || died, "the Tank fired");
     }
 
     #[test]

@@ -471,6 +471,18 @@ impl Game {
                     blit_sprite(fb, sprite, shot.x as i32 - 4 - cam_x, shot.y as i32 - 2 - cam_y);
                 }
             }
+            // Tank bolts: a short bright-red bar (no dedicated raygun sprite).
+            for shot in world.enemy_shots() {
+                let (bx, by) = (shot.x as i32 - cam_x, shot.y as i32 - cam_y);
+                for dy in 0..shot.h as i32 {
+                    for dx in 0..shot.w as i32 {
+                        let (px, py) = (bx + dx, by + dy);
+                        if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
+                            fb[py as usize * WIDTH + px as usize] = 12;
+                        }
+                    }
+                }
+            }
         }
     }
 
