@@ -21,9 +21,17 @@ const KEYS = {
   ArrowRight: 1 << 1,
   ArrowUp: 1 << 2,
   ArrowDown: 1 << 3,
-  Space: 1 << 4,
-  ControlLeft: 1 << 5,
-  Enter: 1 << 6,        // status screen
+  // The original layout: Ctrl jumps, Alt is the pogo, both together fire,
+  // Space shows the status screen. Z/X/C are alternatives for laptops.
+  ControlLeft: 1 << 4,
+  ControlRight: 1 << 4,
+  KeyZ: 1 << 4,
+  AltLeft: 1 << 7,
+  AltRight: 1 << 7,
+  KeyX: 1 << 7,
+  KeyC: 1 << 5,         // fire (jump + pogo)
+  Space: 1 << 6,        // status screen
+  Enter: 1 << 6,
 };
 
 async function main() {
@@ -128,11 +136,11 @@ async function main() {
       } else if (game.game_over()) {
         status.textContent = `Game over · Score ${game.score()} — press Enter to play again.`;
       } else if (game.on_map()) {
-        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · ${game.lives()} lives · Score ${game.score()} — ← ↑ → ↓ walk, Space/Ctrl enters, Enter status, S/L save/load.`;
+        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · ${game.lives()} lives · Score ${game.score()} — arrows walk, Ctrl/Alt enters, Space status, S/L save/load.`;
       } else {
         const n = String(game.current_level()).padStart(2, '0');
-        const pogo = game.has_pogo() ? (game.pogo_active() ? ' · POGO' : ' · pogo (↓+Space)') : '';
-        status.textContent = `LEVEL${n} · ${game.lives()} lives · Parts ${game.parts()}/4 · Score ${game.score()} · Ammo ${game.ammo()}${pogo} — ← → move, Space jumps, Ctrl fires, Enter status.`;
+        const pogo = game.has_pogo() ? (game.pogo_active() ? ' · POGO' : ' · pogo (Alt)') : '';
+        status.textContent = `LEVEL${n} · ${game.lives()} lives · Parts ${game.parts()}/4 · Score ${game.score()} · Ammo ${game.ammo()}${pogo} — arrows move, Ctrl jumps, Alt pogo, Ctrl+Alt fires, Space status.`;
       }
     }
     requestAnimationFrame(loop);

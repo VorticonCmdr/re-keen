@@ -20,7 +20,7 @@ use formats::{
     TileInfo,
 };
 use std::collections::HashMap;
-use world::World;
+use world::{Inventory, LevelResult, Rng, World};
 
 /// One EGA tile is 16x16 pixels.
 pub const TILE: usize = 16;
@@ -36,10 +36,12 @@ pub const FRAME: usize = WIDTH * HEIGHT;
 const START_LIVES: i32 = 4;
 /// Raygun charges at the start of a game.
 const START_AMMO: u32 = 0;
+/// PIT input clock (Hz) and the divisor KEEN1.EXE programs: one game tic is
+/// 8192 clock periods, 145.65 Hz. The host ticks at 60 Hz.
+const PIT_HZ: u32 = 1_193_182;
+const TIC_PERIOD_AT_60HZ: u32 = 8192 * 60;
 /// An extra life every this many points.
 const EXTRA_LIFE_EVERY: u32 = 20000;
-/// Points for each ship part.
-const PART_POINTS: u32 = 10000;
 
 /// The 16-colour EGA palette (RGB), identical to the asset viewer's `EGA_PALETTE`.
 pub const EGA_PALETTE: [[u8; 3]; 16] = [
@@ -59,6 +61,8 @@ pub mod input {
     pub const FIRE: u32 = 1 << 5;
     /// Open the status screen (Space in the original layout).
     pub const STATUS: u32 = 1 << 6;
+    /// The pogo stick (Alt in the original layout); FIRE presses jump and pogo.
+    pub const POGO: u32 = 1 << 7;
 }
 
 /// What the core is currently doing.
@@ -117,20 +121,27 @@ pub struct Game {
     score: u32,
     exit_reached: bool,
     /// Overworld progress: whether we are on the map, which level is open
-    /// (0 = none/map), which of levels 1..=16 are finished, and ammo carried
-    /// between levels.
+    /// (0 = none/map) and which of levels 1..=16 are finished.
     on_map: bool,
     current_level: u8,
     levels_done: [bool; 17],
-    carry_ammo: u32,
-    /// Inventory carried through the whole game: the four ship parts indexed by
-    /// pickup behaviour - 11 (battery), 12 (whiskey), 13 (vacuum), 14
-    /// (joystick) - plus raygun, pogo, and the four keycards.
-    parts: [bool; 4],
-    has_raygun: bool,
-    has_pogo: bool,
-    keys: [bool; 4],
+    /// Ship parts, pogo, keycards and raygun charges.
+    inv: Inventory,
     won: bool,
+    /// The original's random generators (table read from KEEN1.EXE).
+    rng: Rng,
+    /// PIT tics (145.65 Hz) elapsed: the global animation clock.
+    tics: u32,
+    /// Sub-tic remainder of the 60 Hz host clock, in PIT periods * 60.
+    pit_acc: u32,
+    /// Tics accumulated toward the next 6-tic game frame.
+    frame_acc: u32,
+    /// Inputs pressed since the last game frame, so short taps are not lost.
+    latch: u32,
+    /// Keen fell out of the level: the world waits for the sound to end.
+    hold_for_sound: bool,
+    /// Tile animation: the first tile of each tile's animation group.
+    anim_start: Vec<u16>,
     /// Remaining lives, and whether the game is over (0 lives).
     lives: i32,
     game_over: bool,
@@ -148,8 +159,8 @@ pub struct Game {
     menu_index: usize,
     /// Score at which the next extra life is awarded.
     next_extra: u32,
-    /// Keen's map position and the map camera, kept while he is in a level.
-    map_return: Option<(f32, f32, i32, i32)>,
+    /// Keen's map position and the map camera (units), kept while he is in a level.
+    map_return: Option<(i32, i32, i32, i32)>,
     /// Ticks the status screen has been open (its opening animation).
     status_ticks: u32,
     /// Indexed framebuffer; each byte is a 0..=15 index into [`EGA_PALETTE`].
@@ -181,12 +192,15 @@ impl Game {
             on_map: false,
             current_level: 0,
             levels_done: [false; 17],
-            carry_ammo: START_AMMO,
-            parts: [false; 4],
-            has_raygun: false,
-            has_pogo: false,
-            keys: [false; 4],
+            inv: Inventory { ammo: START_AMMO, ..Inventory::default() },
             won: false,
+            rng: Rng::with_table([0; 256]),
+            tics: 0,
+            pit_acc: 0,
+            frame_acc: 0,
+            latch: 0,
+            hold_for_sound: false,
+            anim_start: Vec::new(),
             lives: START_LIVES,
             game_over: false,
             sounds: Vec::new(),
@@ -239,6 +253,8 @@ impl Game {
         let exe = unpack_pklite(self.file("KEEN1.EXE")?).map_err(|e| e.to_string())?;
         let tileinfo = find_tile_info(&exe.image, graphics.tiles.len())
             .ok_or("Could not locate tile info in KEEN1.EXE")?;
+        self.rng = Rng::from_image(&exe.image);
+        self.anim_start = anim_groups(&tileinfo);
 
         // Sound effects are optional: without SOUNDS.CK1 the game is silent.
         let sounds = self
@@ -268,11 +284,7 @@ impl Game {
         self.score = 0;
         self.exit_reached = false;
         self.levels_done = [false; 17];
-        self.carry_ammo = START_AMMO;
-        self.parts = [false; 4];
-        self.has_raygun = false;
-        self.has_pogo = false;
-        self.keys = [false; 4];
+        self.inv = Inventory { ammo: START_AMMO, ..Inventory::default() };
         self.won = false;
         self.lives = START_LIVES;
         self.next_extra = EXTRA_LIFE_EVERY;
@@ -293,58 +305,58 @@ impl Game {
         let mut level = read_level(self.file("LEVEL80.CK1")?).map_err(|e| e.to_string())?;
         mark_done_levels(&mut level, &self.levels_done);
         let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
-        let mut world = World::new_map(&level, graphics);
         // Keen stays where he entered the last level from, and so does the camera.
-        if let Some((x, y, cx, cy)) = self.map_return {
-            world.player.x = x;
-            world.player.y = y;
-            self.camera_x = cx;
-            self.camera_y = cy;
-        }
+        let world = World::new_map(&level, graphics, self.tics, self.map_return);
         self.level = Some(level);
         self.world = Some(world);
         self.on_map = true;
         self.current_level = 0;
+        self.sync_camera();
         Ok(())
     }
 
-    /// Load level `n` (1..=16) as a platforming level, carrying ammo in.
+    /// Load level `n` (1..=16) as a platforming level.
     fn enter_level(&mut self, n: u8) -> Result<(), String> {
         let name = format!("LEVEL{n:02}.CK1");
         let level = read_level(self.file(&name)?).map_err(|e| e.to_string())?;
         let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
+        let mut keen_prev = (0, 0);
         if self.on_map {
             if let Some(w) = self.world.as_ref() {
-                self.map_return = Some((w.player.x, w.player.y, self.camera_x, self.camera_y));
+                let k = w.keen();
+                keen_prev = (k.x, k.y);
+                self.map_return = Some((k.x, k.y, w.scroll_x, w.scroll_y));
             }
         }
-        let mut world = World::new(&level, graphics);
-        world.set_ammo(self.carry_ammo);
-        if self.has_pogo {
-            world.grant_pogo();
-        }
+        let world = World::new_level(&level, graphics, n, keen_prev, self.tics);
         self.level = Some(level);
         self.world = Some(world);
         self.on_map = false;
         self.current_level = n;
-        self.keys = [false; 4]; // keycards are per-level in Keen 1
+        self.inv.keys = [false; 4];
+        self.sync_camera();
         Ok(())
     }
 
-    /// Finish the current level: carry ammo out, mark it done, and return to the
-    /// map. Leaving a level alive with all four ship parts wins the game (the
-    /// original starts its finale here); finishing every level does not.
-    fn return_to_map(&mut self) {
-        if let Some(w) = self.world.as_ref() {
-            self.carry_ammo = w.ammo();
-        }
+    /// Leave the current level alive: mark it done (unless it was left by
+    /// level 13's teleporter) and return to the map. Leaving a level alive
+    /// with all four ship parts wins the game (the original starts its finale
+    /// here); finishing every level does not.
+    fn return_to_map(&mut self, result: LevelResult) {
         let n = self.current_level as usize;
-        if (1..self.levels_done.len()).contains(&n) {
+        if result == LevelResult::Done && (1..self.levels_done.len()).contains(&n) {
             self.levels_done[n] = true;
         }
-        self.keys = [false; 4];
+        if result == LevelResult::Teleport {
+            // FUN_89c1: arrive at the teleporter at (62,37), camera 9x3 tiles
+            // up-left of Keen, unclamped.
+            let (x, y) = (62 << 12, 37 << 12);
+            self.map_return = Some((x, y, x - 0x9000, y - 0x3000));
+            self.play_sound("TELEPORTSND");
+        }
+        self.inv.keys = [false; 4];
         let _ = self.open_map();
-        if self.parts.iter().all(|&p| p) {
+        if self.inv.parts.iter().all(|&p| p) {
             self.won = true;
             self.exit_reached = true;
         }
@@ -354,9 +366,6 @@ impl Game {
     /// entered from. The ship part found in that level is lost again and the
     /// keycards are cleared. Below zero lives the game is over.
     fn die_to_map(&mut self) {
-        if let Some(w) = self.world.as_ref() {
-            self.carry_ammo = w.ammo();
-        }
         // Levels 3, 4, 8 and 16 hold the parts (pickup behaviours 12, 11, 13, 14).
         let part = match self.current_level {
             3 => Some(1),
@@ -366,9 +375,9 @@ impl Game {
             _ => None,
         };
         if let Some(i) = part {
-            self.parts[i] = false;
+            self.inv.parts[i] = false;
         }
-        self.keys = [false; 4];
+        self.inv.keys = [false; 4];
         self.lives -= 1;
         if self.lives < 0 {
             self.game_over = true;
@@ -376,6 +385,15 @@ impl Game {
         }
         if self.open_map().is_ok() {
             self.show_keens_left();
+        }
+    }
+
+    /// Copy the world's camera (units) into the pixel camera used for drawing.
+    fn sync_camera(&mut self) {
+        if let Some(w) = self.world.as_ref() {
+            let (x, y) = w.camera();
+            self.camera_x = x;
+            self.camera_y = y;
         }
     }
 
@@ -401,12 +419,16 @@ impl Game {
         let prev = self.input;
         self.input = input;
         self.tick = self.tick.wrapping_add(1);
+        self.pit_acc += PIT_HZ;
+        let new_tics = self.pit_acc / TIC_PERIOD_AT_60HZ;
+        self.pit_acc %= TIC_PERIOD_AT_60HZ;
+        self.tics = self.tics.wrapping_add(new_tics);
         match self.mode {
             Mode::Boot => self.draw_test_pattern(),
             Mode::Title => {
                 self.draw_title();
                 // Space/Jump advances to the main menu.
-                if (input & input::JUMP != 0) && (prev & input::JUMP == 0) {
+                if input & !prev & (input::JUMP | input::FIRE | input::STATUS) != 0 {
                     self.mode = Mode::Menu;
                 }
             }
@@ -419,7 +441,7 @@ impl Game {
                 if rising(input::DOWN) {
                     self.menu_index = (self.menu_index + 1) % n;
                 }
-                if rising(input::JUMP) || rising(input::FIRE) {
+                if rising(input::JUMP) || rising(input::FIRE) || rising(input::STATUS) {
                     match MenuItem::ALL[self.menu_index] {
                         MenuItem::NewGame => {
                             let _ = self.begin();
@@ -433,7 +455,7 @@ impl Game {
             }
             Mode::Story | Mode::Help => {
                 let rising = |bit: u32| (input & bit != 0) && (prev & bit == 0);
-                if rising(input::JUMP) || rising(input::FIRE) {
+                if rising(input::JUMP) || rising(input::FIRE) || rising(input::STATUS) {
                     self.mode = Mode::Menu;
                 } else if matches!(self.mode, Mode::Story) {
                     self.draw_story();
@@ -472,12 +494,14 @@ impl Game {
                 }
                 // At game over the world freezes until the shell restarts it.
                 if !self.game_over {
-                    self.step_world(input);
-                    // Hold the camera still during the death leap so Keen is
-                    // seen tumbling off the bottom of the frozen view.
-                    let dying = self.world.as_ref().is_some_and(|w| w.is_dying());
-                    if !dying {
-                        self.follow_camera();
+                    self.latch |= input & !prev;
+                    self.frame_acc += new_tics;
+                    // One game frame per 6 tics: 24.27 frames a second.
+                    if self.frame_acc >= world::FRAME_TICS as u32 {
+                        self.frame_acc -= world::FRAME_TICS as u32;
+                        let bits = input | self.latch;
+                        self.latch = 0;
+                        self.step_world(bits);
                     }
                 }
                 self.render_level();
@@ -485,87 +509,52 @@ impl Game {
         }
     }
 
-    /// Step gameplay and apply what the player touched to the level/score/sound.
+    /// Run one game frame and apply its events to score, sound and flow.
     fn step_world(&mut self, input: u32) {
-        let keys = self.keys;
-        let events;
-        {
+        if self.hold_for_sound {
+            // Keen fell out of the level: wait for the plummet sound to end.
+            if self.active_sound.is_some() {
+                return;
+            }
+            self.hold_for_sound = false;
+        }
+        let events = {
             let (Some(world), Some(level)) = (self.world.as_mut(), self.level.as_mut()) else {
                 return;
             };
-            events = world.step(input, level, &self.tileinfo, keys);
-            // Remove collected tiles while we hold the level.
-            for item in events.picked_up.iter().take(events.picked_count).flatten() {
-                level.tiles[item.0] = 0;
+            world.step(input, level, &self.tileinfo, &mut self.inv, &mut self.rng)
+        };
+        self.sync_camera();
+        for name in &events.sounds {
+            self.play_sound(name);
+        }
+        for &points in &events.points {
+            self.add_score(points);
+        }
+        if events.wait_for_sound {
+            self.hold_for_sound = true;
+        }
+        match events.result {
+            Some(LevelResult::Died) => {
+                self.die_to_map();
+                return;
             }
-            // Clear the tiles of any keycard door that just opened.
-            for door in events.opened_doors.iter().take(events.opened_count).flatten() {
-                level.tiles[*door] = 0;
+            Some(r) => {
+                self.return_to_map(r);
+                return;
             }
+            None => {}
         }
+        if let Some(code) = events.map_code {
+            self.map_code(code);
+        }
+    }
 
-        if events.opened_count > 0 {
-            self.play_sound("DOOROPENSND");
-        }
-        if events.jumped {
-            self.play_sound("KEENJUMPSND");
-        }
-        if events.fired {
-            self.play_sound("KEENFIRESND");
-        }
-        if events.hit_enemy {
-            self.play_sound("YORPBOPSND");
-        } else if events.hit_wall {
-            self.play_sound("SHOTHIT");
-        }
-        if events.death_started {
-            self.play_sound("KEENDIESND"); // at the start of the death leap
-        }
-        if events.died {
-            // Fired when the death sequence finishes: lose a life, back to the map.
-            self.die_to_map();
-            return;
-        }
-
-        // Apply pickups to score and inventory while still in the level.
-        for item in events.picked_up.iter().take(events.picked_count).flatten() {
-            let behaviour = item.1;
-            self.add_score(match behaviour {
-                6 => 500,
-                7 => 100,
-                8 => 200,
-                9 => 1000,
-                10 => 5000,
-                11..=14 => PART_POINTS,
-                _ => 0,
-            });
-            match behaviour {
-                11..=14 => self.parts[(behaviour - 11) as usize] = true, // ship parts
-                15 => self.has_raygun = true, // ammo is added in World
-                16 => {
-                    self.has_pogo = true;
-                    if let Some(w) = self.world.as_mut() {
-                        w.grant_pogo();
-                    }
-                }
-                18..=21 => self.keys[(behaviour - 18) as usize] = true,
-                _ => {}
-            }
-            self.play_sound(match behaviour {
-                6..=10 => "GOTBONUSSND",
-                11..=14 => "GOTPARTSND",
-                18..=21 => "GETCARDSND",
-                _ => "GOTITEMSND",
-            });
-        }
-
-        // Screen transitions happen after pickups are banked.
-        if events.reached_exit {
-            self.play_sound("LVLDONESND");
-            self.return_to_map();
-        }
-        if let Some(n) = events.enter_level {
-            self.play_sound("GOINDOORSND");
+    /// Keen pressed a button on an info cell of the map (`FUN_abc2`).
+    fn map_code(&mut self, code: u16) {
+        let n = (code & 0xff) as u8;
+        if (1..=16).contains(&n) && !self.levels_done[n as usize] {
+            self.play_sound("WLDENTERSND");
             let _ = self.enter_level(n); // a missing file just leaves us on the map
         }
     }
@@ -583,87 +572,60 @@ impl Game {
         }
     }
 
-    /// Centre the camera on the player, clamped to the map bounds.
-    fn follow_camera(&mut self) {
-        let (Some(world), Some(level)) = (self.world.as_ref(), self.level.as_ref()) else { return };
-        let p = &world.player;
-        let cx = (p.x + p.w / 2.0) as i32 - WIDTH as i32 / 2;
-        let cy = (p.y + p.h / 2.0) as i32 - HEIGHT as i32 / 2;
-        let max_x = (level.width * TILE).saturating_sub(WIDTH) as i32;
-        let max_y = (level.height * TILE).saturating_sub(HEIGHT) as i32;
-        self.camera_x = cx.clamp(0, max_x);
-        self.camera_y = cy.clamp(0, max_y);
-    }
-
-    /// Blit the visible tiles, then composite the player sprite over them.
+    /// Draw the visible tiles, the sprites (Keen last) and the tiles drawn over
+    /// sprites (sliding doors, the exit door).
     fn render_level(&mut self) {
-        // Animated tiles cycle through a run of 2 or 4 consecutive frames a few
-        // times a second; the map stores the run's base tile.
-        let anim = (self.tick / 8) as usize;
-        let Game { graphics, level, world, framebuffer, camera_x, camera_y, tileinfo, .. } = self;
+        let clock = self.world.as_ref().map_or(self.tics, |w| w.tic);
+        // FUN_12f2/b4f2: every animated tile runs the same 4-step clock,
+        // one step per 16 tics, each at its own phase inside its group.
+        let frame = ((clock >> 4) & 3) as usize;
+        let Game { graphics, level, world, framebuffer, camera_x, camera_y, tileinfo, anim_start, .. } = self;
         let (Some(graphics), Some(level)) = (graphics.as_ref(), level.as_ref()) else { return };
         let fb = &mut framebuffer[..];
         fb.fill(0);
-
+        let animate = |tile: usize| -> usize {
+            let start = anim_start.get(tile).copied().unwrap_or(tile as u16) as usize;
+            let n = tileinfo.get(start).map_or(1, |t| t.frames.max(1) as usize);
+            if n < 2 {
+                return tile;
+            }
+            start + (tile - start + frame) % n
+        };
         let (cam_x, cam_y) = (*camera_x, *camera_y);
         let width = level.width as i32;
         let height = level.height as i32;
         for sy in 0..HEIGHT {
             let world_y = cam_y + sy as i32;
-            let cell_y = world_y / TILE as i32;
+            let cell_y = world_y.div_euclid(TILE as i32);
             if cell_y < 0 || cell_y >= height {
                 continue;
             }
-            let py = (world_y % TILE as i32) as usize;
+            let py = world_y.rem_euclid(TILE as i32) as usize;
             for sx in 0..WIDTH {
                 let world_x = cam_x + sx as i32;
-                let cell_x = world_x / TILE as i32;
+                let cell_x = world_x.div_euclid(TILE as i32);
                 if cell_x < 0 || cell_x >= width {
                     continue;
                 }
-                let mut index = level.tiles[(cell_y * width + cell_x) as usize] as usize;
-                if let Some(ti) = tileinfo.get(index) {
-                    if ti.frames >= 2 {
-                        index += anim % ti.frames as usize;
-                    }
-                }
+                let index = animate(level.tiles[(cell_y * width + cell_x) as usize] as usize);
                 let Some(tile) = graphics.tiles.get(index) else { continue };
-                let px = (world_x % TILE as i32) as usize;
+                let px = world_x.rem_euclid(TILE as i32) as usize;
                 fb[sy * WIDTH + sx] = tile[py * TILE + px];
             }
         }
-
-        // Composite enemies, then the player sprite, over the tiles.
-        if let Some(world) = world.as_ref() {
-            for actor in world.actors() {
-                if let Some(sprite) = graphics.sprite(&actor.sprite_name()) {
-                    let (sx, sy) = actor.sprite_pos();
-                    blit_sprite(fb, sprite, sx as i32 - cam_x, sy as i32 - cam_y);
-                }
+        let Some(world) = world.as_ref() else { return };
+        for (sprite, x, y) in world.draw_list() {
+            if let Some(s) = graphics.sprites.get(sprite as usize) {
+                blit_sprite(fb, s, x - cam_x, y - cam_y);
             }
-            if let Some(sprite) = graphics.sprite(&world.sprite_name()) {
-                let (sx, sy) = world.sprite_pos();
-                blit_sprite(fb, sprite, sx as i32 - cam_x, sy as i32 - cam_y);
-            }
-            if let Some(sprite) = graphics.sprite("KEENSHOT") {
-                for shot in world.shots() {
-                    blit_sprite(fb, sprite, shot.x as i32 - 4 - cam_x, shot.y as i32 - 2 - cam_y);
-                }
-            }
-            // Tank bolts: the real TANKSHOT sprite, or a red bar if it is absent.
-            let tankshot = graphics.sprite("TANKSHOT");
-            for shot in world.enemy_shots() {
-                let (bx, by) = (shot.x as i32 - cam_x, shot.y as i32 - cam_y);
-                if let Some(sprite) = tankshot {
-                    blit_sprite(fb, sprite, bx, by);
-                } else {
-                    for dy in 0..shot.h as i32 {
-                        for dx in 0..shot.w as i32 {
-                            let (px, py) = (bx + dx, by + dy);
-                            if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
-                                fb[py as usize * WIDTH + px as usize] = 12;
-                            }
-                        }
+        }
+        for &(tile, x, y) in world.overlays() {
+            let Some(t) = graphics.tiles.get(animate(tile as usize)) else { continue };
+            for ty in 0..TILE as i32 {
+                for tx in 0..TILE as i32 {
+                    let (px, py) = (x - cam_x + tx, y - cam_y + ty);
+                    if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
+                        fb[py as usize * WIDTH + px as usize] = t[(ty * TILE as i32 + tx) as usize];
                     }
                 }
             }
@@ -733,22 +695,23 @@ impl Game {
 
     /// How many of the four ship parts have been collected.
     pub fn parts(&self) -> u32 {
-        self.parts.iter().filter(|&&p| p).count() as u32
+        self.inv.parts.iter().filter(|&&p| p).count() as u32
     }
 
     /// Whether the player owns the pogo stick.
     pub fn has_pogo(&self) -> bool {
-        self.has_pogo
+        self.inv.pogo
     }
 
     /// Whether the pogo stick is currently bouncing.
     pub fn pogo_active(&self) -> bool {
-        !self.on_map && self.world.as_ref().map(|w| w.pogo_active()).unwrap_or(false)
+        !self.on_map
+            && self.world.as_ref().is_some_and(|w| matches!(w.keen().think, world::Think::KeenPogoAir | world::Think::KeenPogoGround))
     }
 
     /// How many keycards are held (reset on each new level).
     pub fn keys(&self) -> u32 {
-        self.keys.iter().filter(|&&k| k).count() as u32
+        self.inv.keys.iter().filter(|&&k| k).count() as u32
     }
 
     /// Whether all four ship parts have been collected (the game is won).
@@ -789,13 +752,14 @@ impl Game {
         // A dump of KEEN1.EXE's globals from DS:a8fa: the parts from pickup
         // behaviours 11, 13 and 14, the pogo, the part from behaviour 12, then
         // the four keycards.
-        p16(&mut b, 0, flag(self.parts[0]));
-        p16(&mut b, 2, flag(self.parts[2]));
-        p16(&mut b, 4, flag(self.parts[3]));
-        p16(&mut b, 6, flag(self.has_pogo));
-        p16(&mut b, 8, flag(self.parts[1]));
+        let inv = &self.inv;
+        p16(&mut b, 0, flag(inv.parts[0]));
+        p16(&mut b, 2, flag(inv.parts[2]));
+        p16(&mut b, 4, flag(inv.parts[3]));
+        p16(&mut b, 6, flag(inv.pogo));
+        p16(&mut b, 8, flag(inv.parts[1]));
         for k in 0..4 {
-            p16(&mut b, 10 + k * 2, flag(self.keys[k]));
+            p16(&mut b, 10 + k * 2, flag(inv.keys[k]));
         }
         // Level completion (16 levels).
         for i in 0..16 {
@@ -804,16 +768,16 @@ impl Game {
         pi16(&mut b, 50, self.lives as i16);
         p16(&mut b, 52, self.ammo() as u16);
         pi32(&mut b, 54, self.score as i32);
-        // World-map position (256 units per pixel) when on the map.
-        let (mx, my) = if self.on_map {
-            self.world.as_ref().map(|w| (w.player.x, w.player.y)).unwrap_or((0.0, 0.0))
+        // World-map position and camera (256 units per pixel).
+        let (mx, my, cx, cy) = if self.on_map {
+            self.world.as_ref().map(|w| (w.keen().x, w.keen().y, w.scroll_x, w.scroll_y)).unwrap_or_default()
         } else {
-            (0.0, 0.0)
+            self.map_return.unwrap_or_default()
         };
-        pi32(&mut b, 58, (mx * 256.0) as i32);
-        pi32(&mut b, 62, (my * 256.0) as i32);
-        pi32(&mut b, 66, self.camera_x * 256);
-        pi32(&mut b, 70, self.camera_y * 256);
+        pi32(&mut b, 58, mx);
+        pi32(&mut b, 62, my);
+        pi32(&mut b, 66, cx);
+        pi32(&mut b, 70, cy);
         // 74..92: episode-2 city flags, unused in Keen 1 (left zero).
         b
     }
@@ -835,59 +799,50 @@ impl Game {
             i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
         }
 
-        self.parts[0] = r16(bytes, 0) != 0;
-        self.parts[2] = r16(bytes, 2) != 0;
-        self.parts[3] = r16(bytes, 4) != 0;
-        self.has_pogo = r16(bytes, 6) != 0;
-        self.parts[1] = r16(bytes, 8) != 0;
+        let inv = &mut self.inv;
+        inv.parts[0] = r16(bytes, 0) != 0;
+        inv.parts[2] = r16(bytes, 2) != 0;
+        inv.parts[3] = r16(bytes, 4) != 0;
+        inv.pogo = r16(bytes, 6) != 0;
+        inv.parts[1] = r16(bytes, 8) != 0;
         for k in 0..4 {
-            self.keys[k] = r16(bytes, 10 + k * 2) != 0;
+            inv.keys[k] = r16(bytes, 10 + k * 2) != 0;
         }
         for i in 0..16 {
             self.levels_done[i + 1] = r16(bytes, 18 + i * 2) != 0;
         }
         self.lives = ri16(bytes, 50) as i32;
-        self.carry_ammo = r16(bytes, 52) as u32;
+        self.inv.ammo = r16(bytes, 52) as u32;
         self.score = ri32(bytes, 54) as u32;
-        self.has_raygun = false; // not represented in the format
         self.next_extra = (self.score / EXTRA_LIFE_EVERY + 1) * EXTRA_LIFE_EVERY;
         self.won = false;
         self.game_over = self.lives < 0;
         self.exit_reached = false;
         self.mode = Mode::Playing;
-        self.map_return = None;
-
         // Resume on the map at the saved position.
+        let (mx, my) = (ri32(bytes, 58), ri32(bytes, 62));
+        self.map_return = if mx != 0 || my != 0 { Some((mx, my, ri32(bytes, 66), ri32(bytes, 70))) } else { None };
         self.open_map()?;
-        let mx = ri32(bytes, 58) as f32 / 256.0;
-        let my = ri32(bytes, 62) as f32 / 256.0;
-        if mx != 0.0 || my != 0.0 {
-            if let Some(w) = self.world.as_mut() {
-                w.player.x = mx;
-                w.player.y = my;
-            }
-        }
-        self.camera_x = ri32(bytes, 66) / 256;
-        self.camera_y = ri32(bytes, 70) / 256;
         Ok(())
     }
 
-    /// Remaining raygun ammo (carried between levels).
+    /// Remaining raygun charges.
     pub fn ammo(&self) -> u32 {
-        if self.on_map {
-            self.carry_ammo
-        } else {
-            self.world.as_ref().map(|w| w.ammo()).unwrap_or(self.carry_ammo)
-        }
+        self.inv.ammo
     }
 
-    /// Debug: [player_x, player_y, camera_x, camera_y].
+    /// Development hook: start level `n` (1..=16) directly, from the map.
+    pub fn warp(&mut self, n: u8) -> Result<(), String> {
+        if !self.on_map {
+            self.open_map()?;
+        }
+        self.mode = Mode::Playing;
+        self.enter_level(n)
+    }
+
+    /// Debug: [keen_x, keen_y, camera_x, camera_y] in pixels.
     pub fn debug_state(&self) -> Vec<f32> {
-        let (px, py) = self
-            .world
-            .as_ref()
-            .map(|w| (w.player.x, w.player.y))
-            .unwrap_or((0.0, 0.0));
+        let (px, py) = self.world.as_ref().map(|w| (w.keen().x as f32 / 256.0, w.keen().y as f32 / 256.0)).unwrap_or((0.0, 0.0));
         vec![px, py, self.camera_x as f32, self.camera_y as f32]
     }
 
@@ -958,8 +913,8 @@ impl Game {
     /// parts, raygun charges, pogo and keycards, in a zoom-opening window.
     fn draw_status(&mut self) {
         let step = self.status_ticks as usize;
-        let (score, next, lives, parts) = (self.score, self.next_extra, self.lives, self.parts);
-        let (pogo, keys, ammo) = (self.has_pogo, self.keys, self.ammo());
+        let (score, next, lives, parts) = (self.score, self.next_extra, self.lives, self.inv.parts);
+        let (pogo, keys, ammo) = (self.inv.pogo, self.inv.keys, self.ammo());
         let Some(mut c) = self.canvas() else { return };
         if !c.zoom_frame(28, 13, step) {
             return;
@@ -1119,16 +1074,17 @@ impl Game {
         self.draw_page(
             "HOW TO PLAY",
             &[
-                "ARROWS    WALK AND CLIMB",
-                "SPACE     JUMP",
-                "CTRL      FIRE RAYGUN",
-                "DOWN+SPACE  POGO - ONCE FOUND",
+                "ARROWS    WALK",
+                "CTRL      JUMP",
+                "ALT       POGO - ONCE FOUND",
+                "CTRL+ALT  FIRE RAYGUN",
+                "SPACE     STATUS",
                 "",
                 "COLLECT ALL FOUR SHIP PARTS.",
                 "GRAB KEYCARDS TO OPEN DOORS.",
                 "STUN OR DODGE THE MARTIANS -",
                 "THE ROBOTS CANNOT BE HURT.",
-                "ON THE MAP, PRESS UP TO ENTER",
+                "ON THE MAP, PRESS CTRL TO ENTER",
                 "A CITY.",
             ],
         );
@@ -1207,6 +1163,21 @@ fn draw_text(fb: &mut [u8], fonts: &[Vec<u8>], x: i32, y: i32, text: &str, scale
 /// An entrance is the first cell of its code (low 15 bits) in row-major order;
 /// if the cell to its right has the same code it is a 2x2 building, which
 /// also clears that level's gate cells (bit 15 set).
+/// `FUN_12f2`: walk the tiles in order; a tile with `frames = n` starts a
+/// group of n tiles. Returns each tile's group start.
+fn anim_groups(info: &[TileInfo]) -> Vec<u16> {
+    let mut start = vec![0u16; info.len()];
+    let mut t = 0;
+    while t < info.len() {
+        let n = (info[t].frames.max(1) as usize).min(info.len() - t);
+        for s in &mut start[t..t + n] {
+            *s = t as u16;
+        }
+        t += n;
+    }
+    start
+}
+
 fn mark_done_levels(map: &mut Level, done: &[bool; 17]) {
     let w = map.width;
     let mut first: [Option<(usize, usize, bool)>; 17] = [None; 17];
@@ -1298,7 +1269,7 @@ mod tests {
         game.tick(0); // a level frame renders without panicking
         assert!(game.framebuffer().iter().any(|&i| i != 0));
 
-        game.return_to_map();
+        game.return_to_map(LevelResult::Done);
         assert!(game.on_map());
         assert_eq!(game.levels_done(), 1, "the finished level is recorded");
 
@@ -1332,8 +1303,8 @@ mod tests {
         assert!(!game.on_keens_left());
 
         // Score: a ship part is worth 10000; every 20000 gives an extra life.
-        game.add_score(PART_POINTS);
-        game.add_score(PART_POINTS);
+        game.add_score(10_000);
+        game.add_score(10_000);
         assert_eq!(game.lives(), 5, "20000 points give an extra life");
         game.add_score(19_999);
         assert_eq!(game.lives(), 5);
@@ -1342,17 +1313,17 @@ mod tests {
 
         // Dying in level 3 takes back its ship part and returns Keen to the map
         // at the spot he entered from.
-        let start = game.world.as_ref().map(|w| (w.player.x, w.player.y)).unwrap();
+        let start = game.world.as_ref().map(|w| (w.keen().x, w.keen().y)).unwrap();
         game.enter_level(3).expect("level 3");
-        game.parts[1] = true;
-        game.keys[0] = true;
+        game.inv.parts[1] = true;
+        game.inv.keys[0] = true;
         game.die_to_map();
         assert!(game.on_map());
-        assert!(!game.parts[1], "the level's part is lost again");
-        assert!(!game.keys[0]);
+        assert!(!game.inv.parts[1], "the level's part is lost again");
+        assert!(!game.inv.keys[0]);
         assert_eq!(game.lives(), 5);
         assert_eq!(game.levels_done(), 0, "a death does not finish the level");
-        let back = game.world.as_ref().map(|w| (w.player.x, w.player.y)).unwrap();
+        let back = game.world.as_ref().map(|w| (w.keen().x, w.keen().y)).unwrap();
         assert_eq!(back, start, "Keen is back where he entered");
 
         // The game goes on at zero lives and ends below zero.
@@ -1364,8 +1335,8 @@ mod tests {
         // Leaving a level alive with all four parts wins.
         game.restart().unwrap();
         game.enter_level(3).unwrap();
-        game.parts = [true; 4];
-        game.return_to_map();
+        game.inv.parts = [true; 4];
+        game.return_to_map(LevelResult::Done);
         assert!(game.won());
     }
 
@@ -1447,6 +1418,41 @@ mod tests {
     }
 
     #[test]
+    fn every_level_runs_with_scripted_input() {
+        if game_file("KEEN1.EXE").is_none() {
+            return;
+        }
+        let mut game = Game::new();
+        let mut names = vec!["EGAHEAD.CK1".to_string(), "EGALATCH.CK1".into(), "EGASPRIT.CK1".into(), "KEEN1.EXE".into(), "LEVEL80.CK1".into(), "SOUNDS.CK1".into()];
+        names.extend((1..=16).map(|n| format!("LEVEL{n:02}.CK1")));
+        for name in &names {
+            game.load_file(name, &game_file(name).unwrap());
+        }
+        game.begin().unwrap();
+        let script = [input::RIGHT, input::RIGHT | input::JUMP, input::LEFT, input::POGO, input::FIRE, 0, input::RIGHT | input::POGO];
+        for n in 1..=16u8 {
+            game.mode = Mode::Playing;
+            game.game_over = false;
+            game.lives = 9;
+            game.inv.pogo = true;
+            game.inv.ammo = 50;
+            game.enter_level(n).unwrap();
+            for t in 0..400usize {
+                game.tick(script[(t / 90) % script.len()]);
+                if game.on_map() {
+                    break;
+                }
+            }
+        }
+        // The map too.
+        game.open_map().unwrap();
+        game.mode = Mode::Playing;
+        for t in 0..600usize {
+            game.tick([input::RIGHT, input::DOWN, input::LEFT, input::UP][(t / 200) % 4]);
+        }
+    }
+
+    #[test]
     fn save_round_trips_through_the_documented_format() {
         if game_file("KEEN1.EXE").is_none() {
             return;
@@ -1457,13 +1463,13 @@ mod tests {
         }
         game.begin().unwrap();
         // Set a distinctive state.
-        game.parts = [true, false, true, false]; // battery + vacuum
-        game.has_pogo = true;
-        game.keys = [false, true, false, false];
+        game.inv.parts = [true, false, true, false]; // battery + vacuum
+        game.inv.pogo = true;
+        game.inv.keys = [false, true, false, false];
         game.levels_done[3] = true;
         game.levels_done[7] = true;
         game.lives = 2;
-        game.carry_ammo = 9;
+        game.inv.ammo = 9;
         game.score = 12345;
 
         let bytes = game.save();

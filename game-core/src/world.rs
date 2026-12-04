@@ -1,1471 +1,2290 @@
-//! Gameplay simulation: the player, enemies, platformer physics and
-//! tile-accurate collision. Positions are in world pixels. The simulation runs
-//! at the fixed tick rate the shell drives, so behaviour is reproducible on one
-//! platform.
+//! The simulation inside a level and on the world map, modelled on KEEN1.EXE.
 //!
-//! Collision uses the executable's per-tile edge flags (see
-//! [`crate::formats::TileInfo`]): a tile's `top` flag makes its top edge a
-//! floor, `left`/`right` make its sides walls, `bottom` a ceiling. A
-//! fully-solid tile blocks on all four; a one-way platform sets only `top`.
+//! Everything follows the original's object model (see `docs/keen1-re-notes.md`):
 //!
-//! The physics (gravity, speeds, jump impulse) and the enemy AI are a hand-
-//! tuned platformer feel, not the original executable's exact behaviour;
-//! matching those needs reverse-engineering and is a later refinement. Enemies
-//! here all use a walk-and-turn AI (turning at walls and ledges); the real
-//! Gargs, Vorticons and robots differ.
+//! - Positions are 32-bit integers in 1/256 pixel ("units"); a 16 px tile is
+//!   `0x1000`. An object's position is its sprite's top-left corner and its
+//!   collision box comes from the sprite table, per sprite.
+//! - Velocities are units per PIT tic (145.65 Hz). One game frame is 6 tics
+//!   (24.27 frames/s), and the integrators reproduce the original's quirk of
+//!   adding the intermediate velocities of a frame's sub-steps.
+//! - Objects live in a table (Keen is index 0). Each has a type, a think state
+//!   run once per frame and a contact handler called when its box overlaps
+//!   another's. Objects sleep or are deleted far from the screen.
+//! - Keen's tile handler, the keycard doors, ice cannons, the falling block of
+//!   level 16 and the Vorticon border flash run after the objects.
+//!
+//! The world mutates the level (pickups, doors) and the player's inventory,
+//! and reports sounds, points and the level result to the caller.
 
 use crate::formats::{Graphics, Level, TileInfo};
-use crate::{input, TILE};
+use crate::input;
 
-const GRAVITY: f32 = 0.5;
-const MAX_FALL: f32 = 9.0;
-const WALK_SPEED: f32 = 2.0;
-const JUMP_VELOCITY: f32 = -7.5;
-const POGO_VELOCITY: f32 = -8.5; // a plain pogo bounce, higher than a jump
-const POGO_HIGH: f32 = -11.0; // holding Jump bounces higher still
-const SHOT_SPEED: f32 = 6.0;
-const START_AMMO: u32 = 5;
-const DEATH_JUMP: f32 = -8.0; // the upward kick of Keen's death leap
-const DEATH_FALL: f32 = 200.0; // fall this far below the death point, then respawn
+/// One 16 px tile in position units.
+pub const TILE_U: i32 = 0x1000;
+/// PIT tics per game frame on any machine fast enough to render in time.
+pub const FRAME_TICS: i32 = 6;
+/// Info-plane value of Keen's start position.
+const OBJECT_KEEN_START: u16 = 255;
+/// The tile written over collected items and opened doors.
+pub const BLANK_TILE: u16 = 0x8f;
 
-const T: f32 = TILE as f32;
-const EPS: f32 = 0.001;
-
-/// Keen's start marker in the object (sprite) plane.
-pub const OBJECT_KEEN_START: u16 = 255;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Facing {
-    Left,
-    Right,
+/// Object types, as stored in the original's object table.
+pub mod kind {
+    pub const KEEN: u8 = 1;
+    pub const YORP: u8 = 2;
+    pub const GARG: u8 = 3;
+    pub const VORTICON: u8 = 4;
+    pub const BUTLER: u8 = 5;
+    pub const TANK: u8 = 6;
+    pub const CHAIN: u8 = 8;
+    pub const KEEN_SHOT: u8 = 0xa;
+    pub const TANK_SHOT: u8 = 0xb;
+    pub const FRAGMENT: u8 = 0xc;
+    pub const NEW_SPLASH: u8 = 0xd;
+    /// Dying creatures, corpses and splashes: harmless.
+    pub const INERT: u8 = 0xe;
+    pub const ICE_CHUNK: u8 = 0xf;
 }
 
-/// A platforming level (gravity, enemies, shooting) or the overworld map
-/// (free four-directional walking, level entrances, no gravity).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Sprite numbers (indices into the sprite table).
+pub mod spr {
+    pub const KEEN_WALK_R: u16 = 0x00;
+    pub const KEEN_WALK_L: u16 = 0x04;
+    pub const KEEN_JUMP_R: i32 = 0x08;
+    pub const KEEN_JUMP_L: i32 = 0x0e;
+    pub const KEEN_JUMP_R6: u16 = 0x0d;
+    pub const KEEN_JUMP_L6: u16 = 0x13;
+    pub const KEEN_SHOOT_R: u16 = 0x14;
+    pub const KEEN_SHOOT_L: u16 = 0x15;
+    pub const KEEN_DEAD: u16 = 0x16;
+    pub const KEEN_POGO_R: i32 = 0x18;
+    pub const KEEN_POGO_L: i32 = 0x1a;
+    pub const KEEN_ICE: u16 = 0x1c;
+    pub const KEEN_MELT: u16 = 0x1f;
+    pub const MAP_RIGHT: u16 = 0x20;
+    pub const MAP_DOWN: u16 = 0x24;
+    pub const MAP_LEFT: u16 = 0x28;
+    pub const MAP_UP: u16 = 0x2c;
+    pub const YORP_STAND: u16 = 0x30;
+    pub const YORP_RIGHT: u16 = 0x34;
+    pub const YORP_LEFT: u16 = 0x36;
+    pub const YORP_STUN: u16 = 0x38;
+    pub const YORP_CORPSE: u16 = 0x3a;
+    pub const GARG_STAND: u16 = 0x3c;
+    pub const GARG_RIGHT: u16 = 0x40;
+    pub const GARG_LEFT: u16 = 0x42;
+    pub const GARG_CORPSE: u16 = 0x44;
+    pub const VORT_LEFT: u16 = 0x46;
+    pub const VORT_RIGHT: u16 = 0x4a;
+    pub const VORT_STAND: u16 = 0x4e;
+    pub const VORT_JUMP_L: u16 = 0x50;
+    pub const VORT_JUMP_R: u16 = 0x51;
+    pub const VORT_DIE: u16 = 0x52;
+    pub const BUTLER_A: u16 = 0x58;
+    pub const BUTLER_B: u16 = 0x5c;
+    pub const BUTLER_STAND: u16 = 0x60;
+    pub const TANK_A: u16 = 0x62;
+    pub const TANK_B: u16 = 0x66;
+    pub const TANK_STAND: u16 = 0x6a;
+    pub const KEEN_SHOT: u16 = 0x6c;
+    pub const TANK_SHOT: u16 = 0x6d;
+    pub const SPLASH_R: u16 = 0x6e;
+    pub const SPLASH_L: u16 = 0x6f;
+    pub const ICE_SHOT: u16 = 0x70;
+    pub const ICE_CHUNK: u16 = 0x71;
+    pub const CHAIN: u16 = 0x72;
+}
+
+/// A think state (the original's think function pointer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Think {
+    None,
+    /// Remove the object on its next think.
+    Delete,
+    KeenWalk,
+    KeenWindup,
+    KeenAir,
+    KeenPogoAir,
+    KeenPogoGround,
+    KeenShoot,
+    KeenFrozen,
+    KeenDying,
+    KeenExit,
+    YorpWalk,
+    YorpLook,
+    YorpStun,
+    GargLook,
+    GargWalk,
+    VortWalk,
+    VortJump,
+    VortLook,
+    ButlerWalk,
+    ButlerTurn,
+    TankFall,
+    TankWalk,
+    TankTurn,
+    TankFire,
+    ShotFly,
+    Splash,
+    DeathSequence,
+    Corpse,
+    IceFly,
+    Fragment,
+}
+
+/// A contact handler, called as `contact(this, other)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Contact {
+    None,
+    Keen,
+    Yorp,
+    Garg,
+    Vorticon,
+    KeenShot,
+    TankShot,
+    IceChunk,
+    Chain,
+}
+
+/// One entry of the object table.
+#[derive(Clone, Debug)]
+pub struct Obj {
+    pub kind: u8,
+    pub active: bool,
+    pub awake: bool,
+    pub x: i32,
+    pub y: i32,
+    pub vx: i32,
+    pub vy: i32,
+    pub sprite: u16,
+    pub think: Think,
+    contact: Contact,
+    /// Collision box (inclusive): left, top, right, bottom.
+    bbox: [i32; 4],
+    /// This frame's displacement.
+    dx: i32,
+    dy: i32,
+    /// State timer in tics.
+    timer: i32,
+    /// Auxiliary fields: jump power / saved velocity / "fired" flag / death
+    /// frames left, and a second saved velocity.
+    aux: i32,
+    aux2: i32,
+    /// Keen's jump/pogo base sprite.
+    base: i32,
+    /// Vorticon hit points.
+    hp: i32,
+}
+
+impl Obj {
+    fn new(kind: u8, x: i32, y: i32, sprite: u16, think: Think, contact: Contact) -> Obj {
+        Obj {
+            kind,
+            active: true,
+            awake: true,
+            x,
+            y,
+            vx: 0,
+            vy: 0,
+            sprite,
+            think,
+            contact,
+            bbox: [0; 4],
+            dx: 0,
+            dy: 0,
+            timer: 0,
+            aux: 0,
+            aux2: 0,
+            base: 0,
+            hp: 0,
+        }
+    }
+
+    /// The collision box, inclusive, in units.
+    pub fn bbox(&self) -> [i32; 4] {
+        self.bbox
+    }
+}
+
+/// The player's possessions, owned by the game and lent to the world.
+#[derive(Clone, Debug, Default)]
+pub struct Inventory {
+    pub ammo: u32,
+    pub pogo: bool,
+    pub keys: [bool; 4],
+    /// Ship parts by pickup behaviour 11..=14.
+    pub parts: [bool; 4],
+}
+
+/// How a level ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelResult {
+    Died,
+    Done,
+    /// Level 13's teleporter: back to the map, the level not finished.
+    Teleport,
+}
+
+/// What happened during one frame.
+#[derive(Debug, Default)]
+pub struct Events {
+    /// Sounds started this frame, in order (by SOUNDS.CK1 name).
+    pub sounds: Vec<&'static str>,
+    /// Points scored, one entry per item.
+    pub points: Vec<u32>,
+    /// Set when the level is over.
+    pub result: Option<LevelResult>,
+    /// Keen touched a Yorp statue: show the level's message.
+    pub statue: bool,
+    /// On the map: the info value under Keen when a button was held.
+    pub map_code: Option<u16>,
+    /// Keen fell out of the level: hold the game until the sound ends.
+    pub wait_for_sound: bool,
+}
+
+/// The original's two random generators: a 256-byte table read in sequence
+/// (`FUN_be70`) and an additive lagged-Fibonacci generator (`FUN_bdfe`).
+#[derive(Clone, Debug)]
+pub struct Rng {
+    table: [u8; 256],
+    index: u8,
+    fib: [u16; 18],
+    i: usize,
+    j: usize,
+}
+
+impl Rng {
+    /// The 256-byte table starts with these bytes in KEEN1.EXE.
+    const SIGNATURE: [u8; 8] = [0, 8, 109, 220, 222, 241, 149, 107];
+
+    /// Find the table in the unpacked executable; a fixed stand-in otherwise.
+    pub fn from_image(image: &[u8]) -> Rng {
+        let mut table = [0u8; 256];
+        match image.windows(8).position(|w| w == Self::SIGNATURE) {
+            Some(at) if at + 256 <= image.len() => table.copy_from_slice(&image[at..at + 256]),
+            _ => {
+                for (k, b) in table.iter_mut().enumerate() {
+                    *b = (k as u32 * 167 + 13) as u8;
+                }
+            }
+        }
+        Rng::with_table(table)
+    }
+
+    pub fn with_table(table: [u8; 256]) -> Rng {
+        let mut fib = [0u16; 18];
+        let init = [1, 1, 2, 3, 5, 8, 13, 21, 54, 75, 129, 204, 323, 527, 850, 1377, 2227];
+        fib[1..].copy_from_slice(&init);
+        // The original seeds from the clock and draws once; use a fixed seed so
+        // the simulation stays deterministic.
+        let mut rng = Rng { table, index: 0, fib, i: 17, j: 5 };
+        rng.upto(1);
+        rng
+    }
+
+    /// `FUN_be70`: the next byte of the table.
+    pub fn rnd(&mut self) -> i32 {
+        self.index = self.index.wrapping_add(1);
+        self.table[self.index as usize] as i32
+    }
+
+    /// `FUN_bdfe`: a value in 0..=n (folded, not uniform).
+    pub fn upto(&mut self, n: i32) -> i32 {
+        let bits = 32 - (n.max(1) as u32).leading_zeros();
+        let mask = ((1u32 << bits) - 1) as u16;
+        let (i, j) = (self.i, self.j);
+        self.fib[i] = self.fib[i].wrapping_add(self.fib[j]).wrapping_add(1);
+        self.fib[0] = self.fib[0].wrapping_add(self.fib[i]);
+        self.i = if i == 1 { 17 } else { i - 1 };
+        self.j = if j == 1 { 17 } else { j - 1 };
+        let mut r = (self.fib[0] & mask) as i32;
+        if r > n {
+            r >>= 1;
+        }
+        r
+    }
+}
+
+/// Level or world map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorldKind {
     Level,
     Map,
 }
 
-#[derive(Clone, Copy)]
-enum Edge {
-    Top,
-    Right,
-    Bottom,
-    Left,
+/// A running tile effect.
+#[derive(Clone, Debug)]
+enum Effect {
+    /// An opened keycard door sliding down behind the floor.
+    Door { x: i32, y: i32, timer: i32, tile: u16, below2: u16, below3: u16 },
+    /// An ice cannon (info codes 6..=9).
+    Cannon { x: i32, y: i32, dir: u8, last: u32 },
+    /// Level 16's falling block, dropped by shooting the chain.
+    Block { cx: i32, y: i32, last: u32, steps: u8 },
+    /// The screen border flashing after a Vorticon dies.
+    Flash { t: i32 },
 }
 
-/// The player (Commander Keen). Position is the collision box's top-left corner.
-pub struct Player {
-    pub x: f32,
-    pub y: f32,
-    pub vx: f32,
-    pub vy: f32,
-    pub w: f32,
-    pub h: f32,
-    pub off_x: f32,
-    pub off_y: f32,
-    pub facing: Facing,
-    pub on_ground: bool,
-    pub anim: u32,
-    pub alive: bool,
+/// The joystick-style input of one frame: a direction and two buttons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Buttons {
+    /// 0 north, 1 north-east, ... 7 north-west, 8 none.
+    dir: u8,
+    b1: bool,
+    b2: bool,
 }
 
-/// An enemy actor driven by a per-species AI.
-pub struct Actor {
-    pub kind: u16,
-    pub x: f32,
-    pub y: f32,
-    pub vx: f32,
-    pub vy: f32,
-    pub w: f32,
-    pub h: f32,
-    pub off_x: f32,
-    pub off_y: f32,
-    pub facing: Facing,
-    pub on_ground: bool,
-    pub anim: u32,
-    pub alive: bool,
-    right_base: &'static str,
-    left_base: &'static str,
-    stand: &'static str,
-    frames: u32,
-    speed: f32,
-    /// Shots still needed to kill it (ignored when `immortal`).
-    hp: u8,
-    /// Keen's raygun cannot kill it (robots) — the bolt just stops.
-    immortal: bool,
-    /// Touching it kills Keen.
-    lethal: bool,
-    /// Push Keen along its facing on contact (Butler Robot) instead of killing.
-    pushes: bool,
-    /// Upward velocity of its periodic hop (0 = never jumps).
-    jump_vel: f32,
-    /// Chase Keen when he is near and roughly level (Garg).
-    charges: bool,
-    /// Faster walk once it sees Keen on its row (Vorticon); 0 = no change.
-    sight_speed: f32,
-    /// Fire a lethal bolt at Keen when roughly level (Tank Robot).
-    shoots: bool,
-    /// Counts down to the next hop or shot.
-    timer: u32,
-    /// Killed: it now lies as a corpse / plays its death animation, harmless.
-    dead: bool,
-    /// Sprite base for the death/corpse frames (e.g. "YORPCORPSE", "VORTDIE").
-    death_base: &'static str,
-    /// Number of death frames; the animation advances to the last and holds.
-    death_n: u8,
-}
-
-/// A raygun shot travelling horizontally.
-pub struct Shot {
-    pub x: f32,
-    pub y: f32,
-    vx: f32,
-    pub w: f32,
-    pub h: f32,
-    life: u32,
-}
-
-/// The reverse-engineered behaviour of one Keen 1 creature, keyed by its
-/// sprite-plane object code. Codes were identified by cross-referencing each
-/// level's code counts against the KeenWiki level descriptions:
-///   1=Yorp, 2=Garg, 3=Vorticon, 4=Butler Robot, 5=Tank Robot.
-/// Behaviours (contact harm, shots-to-kill, jumps, charging, the Tank's bolt)
-/// come from the KeenWiki creature pages. Pat Pats are tile hazards, not sprite
-/// objects, and codes 6/9/10/23/144 are rare non-creature markers left inert.
-#[derive(Clone, Copy)]
-struct Profile {
-    right: &'static str,
-    left: &'static str,
-    stand: &'static str,
-    frames: u32,
-    speed: f32,
-    hp: u8,
-    immortal: bool,
-    lethal: bool,
-    pushes: bool,
-    jump_vel: f32,
-    charges: bool,
-    sight_speed: f32,
-    shoots: bool,
-    death_base: &'static str,
-    death_n: u8,
-}
-
-fn species(kind: u16) -> Option<Profile> {
-    let base = Profile {
-        right: "",
-        left: "",
-        stand: "",
-        frames: 2,
-        speed: 1.0,
-        hp: 1,
-        immortal: false,
-        lethal: true,
-        pushes: false,
-        jump_vel: 0.0,
-        charges: false,
-        sight_speed: 0.0,
-        shoots: false,
-        death_base: "",
-        death_n: 0,
-    };
-    Some(match kind {
-        // Yorp: slow, harmless to touch, dies in one shot, makes small hops.
-        1 => Profile {
-            right: "YORPRIGHT", left: "YORPLEFT", stand: "YORPSTAND1",
-            frames: 2, speed: 0.5, lethal: false, jump_vel: -3.5,
-            death_base: "YORPCORPSE", death_n: 2, ..base
-        },
-        // Garg: fast, deadly, charges at Keen when near; dies in one shot.
-        2 => Profile {
-            right: "GARGRIGHT", left: "GARGLEFT", stand: "GARGSTAND1",
-            frames: 2, speed: 1.1, charges: true,
-            death_base: "GARGCORPSE", death_n: 2, ..base
-        },
-        // Vorticon: deadly, jumps high, speeds up on sight, takes four shots.
-        3 => Profile {
-            right: "VORTRIGHT", left: "VORTLEFT", stand: "VORTSTAND1",
-            frames: 4, speed: 1.0, hp: 4, jump_vel: -8.0, sight_speed: 1.7,
-            death_base: "VORTDIE", death_n: 6, ..base
-        },
-        // Butler Robot: indestructible, harmless but shoves Keen along its path.
-        4 => Profile {
-            right: "CANRIGHT", left: "CANLEFT", stand: "CANSTAND1",
-            frames: 4, speed: 0.8, immortal: true, lethal: false, pushes: true, ..base
-        },
-        // Tank Robot: indestructible, fires a deadly bolt when level with Keen.
-        5 => Profile {
-            right: "TANKRIGHT", left: "TANKLEFT", stand: "TANKSTAND1",
-            frames: 4, speed: 0.5, immortal: true, lethal: false, shoots: true, ..base
-        },
-        _ => return None,
-    })
-}
-
-impl Actor {
-    pub fn sprite_name(&self) -> String {
-        if self.dead {
-            // Advance through the death frames once, then hold on the last.
-            let last = self.death_n.saturating_sub(1) as u32;
-            let frame = (self.anim / 6).min(last) + 1;
-            return format!("{}{frame}", self.death_base);
-        }
-        if self.vx == 0.0 {
-            return self.stand.to_string();
-        }
-        let base = match self.facing {
-            Facing::Right => self.right_base,
-            Facing::Left => self.left_base,
+impl Buttons {
+    /// Button 1 jumps, button 2 is the pogo; FIRE presses both.
+    fn from_input(bits: u32) -> Buttons {
+        let up = bits & input::UP != 0;
+        let down = bits & input::DOWN != 0;
+        let left = bits & input::LEFT != 0;
+        let right = bits & input::RIGHT != 0;
+        let v = match (up, down) {
+            (true, false) => -1,
+            (false, true) => 1,
+            _ => 0,
         };
-        let frame = (self.anim / 8) % self.frames + 1;
-        format!("{base}{frame}")
+        let h = match (left, right) {
+            (true, false) => -1,
+            (false, true) => 1,
+            _ => 0,
+        };
+        let dir = match (h, v) {
+            (0, -1) => 0,
+            (1, -1) => 1,
+            (1, 0) => 2,
+            (1, 1) => 3,
+            (0, 1) => 4,
+            (-1, 1) => 5,
+            (-1, 0) => 6,
+            (-1, -1) => 7,
+            _ => 8,
+        };
+        let fire = bits & input::FIRE != 0;
+        Buttons {
+            dir,
+            b1: fire || bits & input::JUMP != 0,
+            b2: fire || bits & input::POGO != 0,
+        }
     }
 
-    pub fn sprite_pos(&self) -> (f32, f32) {
-        (self.x - self.off_x, self.y - self.off_y)
+    fn rightish(self) -> bool {
+        matches!(self.dir, 1..=3)
+    }
+
+    fn leftish(self) -> bool {
+        matches!(self.dir, 5..=7)
     }
 }
 
-/// Something the player touched this tick that the owner must react to.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct StepEvents {
-    pub picked_up: [Option<(usize, i16)>; 8],
-    pub picked_count: usize,
-    pub reached_exit: bool,
-    pub died: bool,
-    pub jumped: bool,
-    pub fired: bool,
-    pub hit_enemy: bool,
-    pub hit_wall: bool,
-    /// Keen's death leap just began (play the death sound once).
-    pub death_started: bool,
-    /// On the overworld map: the level the player just chose to enter (1..=16).
-    pub enter_level: Option<u8>,
-    /// Level cells of keycard doors just opened (to clear from the tile map).
-    pub opened_doors: [Option<usize>; 8],
-    pub opened_count: usize,
+/// Everything a think needs besides the object itself.
+struct Frame<'a> {
+    level: &'a mut Level,
+    info: &'a [TileInfo],
+    inv: &'a mut Inventory,
+    rng: &'a mut Rng,
+    ev: &'a mut Events,
+    tics: i32,
+    now: Buttons,
+    prev: Buttons,
 }
 
-/// The gameplay state for one level.
+/// Tile number at a cell; zero outside the map.
+fn tile_at(level: &Level, x: i32, y: i32) -> u16 {
+    if x < 0 || y < 0 || x >= level.width as i32 || y >= level.height as i32 {
+        return 0;
+    }
+    level.tiles[y as usize * level.width + x as usize]
+}
+
+fn info_of(info: &[TileInfo], tile: u16) -> TileInfo {
+    info.get(tile as usize).copied().unwrap_or_default()
+}
+
+fn object_at(level: &Level, x: i32, y: i32) -> u16 {
+    if x < 0 || y < 0 || x >= level.width as i32 || y >= level.height as i32 {
+        return 0;
+    }
+    level.objects[y as usize * level.width + x as usize]
+}
+
+// --- the integrators (KEEN1.EXE FUN_2c0e, 2c53, 2c9e, 2ce1) ----------------
+
+/// Accelerate x by `a` per tic, |vx| <= 120, adding the intermediate
+/// velocities of all but the last tic to this frame's dx.
+fn accel_x(o: &mut Obj, a: i32, tics: i32) {
+    for i in 1..=tics {
+        o.vx = (o.vx + a).clamp(-0x78, 0x78);
+        if i != tics {
+            o.dx += o.vx;
+        }
+    }
+}
+
+fn accel_y(o: &mut Obj, limit: i32, a: i32, tics: i32) {
+    for i in 1..=tics {
+        o.vy = (o.vy + a).clamp(-limit, limit);
+        if i != tics {
+            o.dy += o.vy;
+        }
+    }
+}
+
+fn gravity(o: &mut Obj, tics: i32) {
+    for i in 1..=tics {
+        o.vy = (o.vy + 3).clamp(-400, 200);
+        if i != tics {
+            o.dy += o.vy;
+        }
+    }
+}
+
+/// Collision bits from [`clip`].
+const HIT_LEFT: u8 = 1;
+const LANDED: u8 = 2;
+const HIT_RIGHT: u8 = 4;
+const HIT_CEILING: u8 = 8;
+
+/// Add the velocity for the frame, then clip against the tiles.
+fn integrate(o: &mut Obj, level: &Level, info: &[TileInfo], tics: i32) -> u8 {
+    o.dx += o.vx * tics;
+    o.dy += o.vy * tics;
+    clip(o, level, info, false)
+}
+
+type Edge = fn(&TileInfo) -> u16;
+
+/// `FUN_2d0b`: move the box by (dx, dy), vertically first, testing only the
+/// row or column the moving edge enters. Tiles with only a top edge are thus
+/// one-way platforms. `gates` makes info cells with bit 15 solid (world map).
+fn clip(o: &mut Obj, level: &Level, info: &[TileInfo], gates: bool) -> u8 {
+    let solid = |x: i32, y: i32, edge: Edge| {
+        edge(&info_of(info, tile_at(level, x, y))) != 0 || (gates && object_at(level, x, y) & 0x8000 != 0)
+    };
+    let top_e: Edge = |t| t.top;
+    let bottom_e: Edge = |t| t.bottom;
+    let left_e: Edge = |t| t.left;
+    let right_e: Edge = |t| t.right;
+    o.dx = o.dx.clamp(-0xf00, 0xf00);
+    o.dy = o.dy.clamp(-0xf00, 0xf00);
+    let [left, mut top, right, mut bottom] = o.bbox;
+    let mut result = 0;
+    top += o.dy;
+    bottom += o.dy;
+    if o.dy > 0 && bottom >> 12 != (bottom - o.dy) >> 12 {
+        if (left >> 12..=right >> 12).any(|c| solid(c, bottom >> 12, top_e)) {
+            o.vy = 0;
+            let d = (bottom + 1) & 0xfff;
+            o.dy -= d;
+            top -= d;
+            bottom -= d;
+            result |= LANDED;
+        }
+    } else if o.dy < 0 && top >> 12 != (top - o.dy) >> 12 && (left >> 12..=right >> 12).any(|c| solid(c, top >> 12, bottom_e)) {
+        o.vy = 0;
+        let d = 0x1000 - (top & 0xfff);
+        o.dy += d;
+        top += d;
+        bottom += d;
+        result |= HIT_CEILING;
+    }
+    let (l, r) = (left + o.dx, right + o.dx);
+    if o.dx > 0 && r >> 12 != (r - o.dx) >> 12 {
+        if (top >> 12..=bottom >> 12).any(|row| solid(r >> 12, row, left_e)) {
+            o.vx = 0;
+            o.dx -= (r + 1) & 0xfff;
+            return result | HIT_RIGHT;
+        }
+    } else if o.dx < 0 && l >> 12 != (l - o.dx) >> 12 && (top >> 12..=bottom >> 12).any(|row| solid(l >> 12, row, right_e)) {
+        o.vx = 0;
+        o.dx += 0x1000 - (l & 0xfff);
+        return result | HIT_LEFT;
+    }
+    result
+}
+
+/// The level or world map simulation.
 pub struct World {
-    pub player: Player,
-    kind: WorldKind,
-    actors: Vec<Actor>,
-    shots: Vec<Shot>,
-    /// Bolts fired by Tank Robots; lethal to Keen.
-    enemy_shots: Vec<Shot>,
-    /// While true, Keen is in his death leap (no control, no collision); the
-    /// life is lost only when the leap carries him off-screen.
-    dying: bool,
-    /// The y Keen died at, so the leap can fall a full screen below it.
-    death_y0: f32,
-    ammo: u32,
-    has_pogo: bool,
-    pogo: bool,
-    /// Facing on the overworld map: 0=down, 1=up, 2=left, 3=right.
-    map_dir: u8,
-    /// Frames left showing Keen's firing pose after a shot.
-    shoot_display: u32,
-    prev_input: u32,
-    spawn_x: f32,
-    spawn_y: f32,
+    pub kind: WorldKind,
+    objs: Vec<Obj>,
+    effects: Vec<Effect>,
+    /// Per-sprite collision boxes in units: left, top, right, bottom.
+    hitboxes: Vec<[i32; 4]>,
+    /// The global PIT tic counter (drives every animation).
+    pub tic: u32,
+    /// Camera (scroll) position in units.
+    pub scroll_x: i32,
+    pub scroll_y: i32,
+    /// Keen's facing: the sign of his last non-zero x velocity.
+    facing: i32,
+    prev: Buttons,
+    level_no: u8,
+    width: i32,
+    height: i32,
+    /// Tiles drawn over the sprites this frame: (tile, x px, y px) in the level.
+    overlays: Vec<(u16, i32, i32)>,
+    /// Keen fell out of the level; he dies once the sound has played.
+    fall_pending: bool,
+    /// God mode (the G+O+D cheat): no deaths, no collision on the map.
+    pub god: bool,
 }
 
 impl World {
-    /// Create a world for `level`, spawning Keen at object code 255 and an enemy
-    /// for each recognised actor code, sizing collision boxes from `graphics`.
-    /// Build a platforming level (enemies, gravity, shooting).
-    pub fn new(level: &Level, graphics: &Graphics) -> World {
-        Self::build(level, graphics, WorldKind::Level)
+    fn hitboxes(graphics: &Graphics) -> Vec<[i32; 4]> {
+        graphics.sprites.iter().map(|s| s.hitbox.map(|v| (v * 256.0) as i32)).collect()
     }
 
-    /// Build the overworld map: Keen at object code 255, no enemies, no gravity;
-    /// info-plane codes 1..=16 are level entrances read live during stepping.
-    pub fn new_map(level: &Level, graphics: &Graphics) -> World {
-        Self::build(level, graphics, WorldKind::Map)
-    }
-
-    fn build(level: &Level, graphics: &Graphics, kind: WorldKind) -> World {
-        let keen_hitbox = graphics.sprite("KEENWALKR1").map(|s| s.hitbox).unwrap_or([4.0, 1.0, 11.0, 23.0]);
-        let (mut cx, mut cy) = (level.width / 2, level.height / 2);
-        let mut actors = Vec::new();
-
-        for (i, &obj) in level.objects.iter().enumerate() {
-            let (ox, oy) = (i % level.width, i / level.width);
-            if obj == OBJECT_KEEN_START {
-                cx = ox;
-                cy = oy;
-            } else if kind == WorldKind::Level {
-                if let Some(p) = species(obj) {
-                let (right, left, stand, frames, speed) = (p.right, p.left, p.stand, p.frames, p.speed);
-                let s = graphics.sprite(stand);
-                let (w, h, hb) = s
-                    .map(|s| (s.width as f32, s.height as f32, s.hitbox))
-                    .unwrap_or((16.0, 24.0, [2.0, 2.0, 14.0, 22.0]));
-                let bw = (hb[2] - hb[0]).max(1.0);
-                let bh = (hb[3] - hb[1]).max(1.0);
-                // Rest the actor's feet on the bottom of its marked tile.
-                let x = (ox * TILE) as f32 + (T - bw) / 2.0;
-                let y = ((oy + 1) * TILE) as f32 - bh;
-                let _ = (w, h);
-                actors.push(Actor {
-                    kind: obj,
-                    x,
-                    y,
-                    vx: 0.0,
-                    vy: 0.0,
-                    w: bw,
-                    h: bh,
-                    off_x: hb[0],
-                    off_y: hb[1],
-                    facing: Facing::Left,
-                    on_ground: false,
-                    anim: 0,
-                    alive: true,
-                    right_base: right,
-                    left_base: left,
-                    stand,
-                    frames,
-                    speed,
-                    hp: p.hp,
-                    immortal: p.immortal,
-                    lethal: p.lethal,
-                    pushes: p.pushes,
-                    jump_vel: p.jump_vel,
-                    charges: p.charges,
-                    sight_speed: p.sight_speed,
-                    shoots: p.shoots,
-                    // Stagger initial hop/shot timers so a row of actors doesn't
-                    // act in lockstep.
-                    timer: 40 + (i as u32 * 17) % 50,
-                    dead: false,
-                    death_base: p.death_base,
-                    death_n: p.death_n,
-                });
-                }
-            }
-        }
-
-        let w = (keen_hitbox[2] - keen_hitbox[0]).max(1.0);
-        let full_h = (keen_hitbox[3] - keen_hitbox[1]).max(1.0);
-        // On the overworld Keen clips as roughly one tile so he fits through the
-        // narrow paths; his full platforming box is 22px tall and would not.
-        let (h, off_y) = match kind {
-            WorldKind::Level => (full_h, keen_hitbox[1]),
-            WorldKind::Map => (14.0, keen_hitbox[1] + full_h - 14.0),
-        };
-        let x = (cx * TILE) as f32 + (T - w) / 2.0;
-        let y = (cy * TILE) as f32;
-        let player = Player {
-            x,
-            y,
-            vx: 0.0,
-            vy: 0.0,
-            w,
-            h,
-            off_x: keen_hitbox[0],
-            off_y,
-            facing: Facing::Right,
-            on_ground: false,
-            anim: 0,
-            alive: true,
-        };
+    fn blank(kind: WorldKind, level: &Level, graphics: &Graphics, level_no: u8, tic: u32) -> World {
         World {
-            player,
             kind,
-            actors,
-            shots: Vec::new(),
-            enemy_shots: Vec::new(),
-            dying: false,
-            death_y0: 0.0,
-            ammo: START_AMMO,
-            has_pogo: false,
-            pogo: false,
-            map_dir: 0,
-            shoot_display: 0,
-            prev_input: 0,
-            spawn_x: x,
-            spawn_y: y,
+            objs: Vec::new(),
+            effects: Vec::new(),
+            hitboxes: Self::hitboxes(graphics),
+            tic,
+            scroll_x: 0,
+            scroll_y: 0,
+            facing: 1,
+            prev: Buttons { dir: 8, b1: true, b2: true },
+            level_no,
+            width: level.width as i32,
+            height: level.height as i32,
+            overlays: Vec::new(),
+            fall_pending: false,
+            god: false,
         }
     }
 
-    /// Seed carried-over ammo when entering a level.
-    pub fn set_ammo(&mut self, ammo: u32) {
-        self.ammo = ammo;
-    }
-
-    /// Allow pogo bouncing (the player already owns the pogo stick).
-    pub fn grant_pogo(&mut self) {
-        self.has_pogo = true;
-    }
-
-    /// Whether the pogo stick is currently active (bouncing).
-    pub fn pogo_active(&self) -> bool {
-        self.pogo
-    }
-
-    pub fn actors(&self) -> &[Actor] {
-        &self.actors
-    }
-
-    pub fn enemy_shots(&self) -> &[Shot] {
-        &self.enemy_shots
-    }
-
-    pub fn shots(&self) -> &[Shot] {
-        &self.shots
-    }
-
-    pub fn ammo(&self) -> u32 {
-        self.ammo
-    }
-
-    /// Advance one tick. Returns what the player touched.
-    pub fn step(&mut self, input: u32, level: &Level, info: &[TileInfo], keys: [bool; 4]) -> StepEvents {
-        if self.kind == WorldKind::Map {
-            return self.map_step(input, level, info);
-        }
-        let mut events = StepEvents::default();
-
-        // Keen's death leap: he kicks up, then falls (no control, no collision,
-        // the rest of the world frozen) until he drops a screen below where he
-        // died, at which point the life is lost and he respawns.
-        if self.dying {
-            self.player.vy = (self.player.vy + GRAVITY).min(MAX_FALL);
-            self.player.y += self.player.vy;
-            self.player.anim = self.player.anim.wrapping_add(1);
-            if self.player.y - self.death_y0 > DEATH_FALL {
-                self.dying = false;
-                self.respawn();
-                events.died = true;
+    /// Start level `level_no`. `keen_prev` is where Keen's object was before
+    /// (his map position): creatures placed above or left of his start see
+    /// that position when choosing a direction, as in the original. `tic` is
+    /// the game's running tic counter.
+    pub fn new_level(level: &Level, graphics: &Graphics, level_no: u8, keen_prev: (i32, i32), tic: u32) -> World {
+        let mut w = World::blank(WorldKind::Level, level, graphics, level_no, tic);
+        let keen = Obj::new(kind::KEEN, keen_prev.0, keen_prev.1, spr::KEEN_WALK_R, Think::KeenWalk, Contact::Keen);
+        w.objs.push(keen);
+        for ty in 0..level.height {
+            for tx in 0..level.width {
+                let code = level.objects[ty * level.width + tx];
+                let (x, y) = ((tx as i32) << 12, (ty as i32) << 12);
+                let kx = w.objs[0].x;
+                match code {
+                    1 => {
+                        let mut o = Obj::new(kind::YORP, x, y + 0x800, spr::YORP_STAND, Think::YorpWalk, Contact::Yorp);
+                        o.vx = if x >= kx { -0x3c } else { 0x3c };
+                        w.spawn(o);
+                    }
+                    2 => {
+                        let o = Obj::new(kind::GARG, x, y, spr::GARG_STAND, Think::GargLook, Contact::Garg);
+                        w.spawn(o);
+                    }
+                    3 => {
+                        let mut o = Obj::new(kind::VORTICON, x, y, spr::VORT_STAND, Think::VortWalk, Contact::Vorticon);
+                        o.hp = if level_no == 16 { 0x68 } else { 3 };
+                        o.vx = if x <= kx { 0x5a } else { -0x5a };
+                        w.spawn(o);
+                    }
+                    4 => {
+                        let mut o = Obj::new(kind::BUTLER, x, y, spr::BUTLER_STAND, Think::ButlerWalk, Contact::None);
+                        o.vx = if x < kx { -0x5a } else { 0x5a };
+                        w.spawn(o);
+                    }
+                    5 => {
+                        let mut o = Obj::new(kind::TANK, x, y + 0x800, spr::TANK_STAND, Think::TankFall, Contact::None);
+                        o.vx = if x < kx { -0x5a } else { 0x5a };
+                        w.spawn(o);
+                    }
+                    6..=9 => w.effects.push(Effect::Cannon { x: tx as i32, y: ty as i32, dir: (code - 6) as u8, last: tic >> 7 }),
+                    10 => {
+                        let o = Obj::new(kind::CHAIN, x, y, spr::CHAIN, Think::None, Contact::Chain);
+                        w.spawn(o);
+                    }
+                    OBJECT_KEEN_START => {
+                        w.objs[0].x = x;
+                        w.objs[0].y = y + 0x800;
+                    }
+                    _ => {}
+                }
             }
-            return events;
         }
+        // The camera starts with Keen 160 px from the left and 80 px from the top.
+        let (kx, ky) = (w.objs[0].x, w.objs[0].y);
+        w.scroll_x = kx - 0xa000;
+        w.scroll_y = ky - 0x5000;
+        w.clamp_scroll();
+        w.update_box(0);
+        w
+    }
 
-        self.shoot_display = self.shoot_display.saturating_sub(1);
-
-        // --- player ---
-        let left = input & input::LEFT != 0;
-        let right = input & input::RIGHT != 0;
-        let down = input & input::DOWN != 0;
-        let jump = input & input::JUMP != 0;
-        let jump_pressed = jump && (self.prev_input & input::JUMP == 0);
-        let fire_pressed = (input & input::FIRE != 0) && (self.prev_input & input::FIRE == 0);
-        self.prev_input = input;
-
-        // Down+Jump toggles the pogo stick once owned; that press is not a jump.
-        let pogo_toggle = self.has_pogo && down && jump_pressed;
-        if pogo_toggle {
-            self.pogo = !self.pogo;
+    /// Open the world map. Keen starts on the start marker unless `resume`
+    /// gives his position and the camera (units).
+    pub fn new_map(level: &Level, graphics: &Graphics, tic: u32, resume: Option<(i32, i32, i32, i32)>) -> World {
+        let mut w = World::blank(WorldKind::Map, level, graphics, 0, tic);
+        let start = level
+            .objects
+            .iter()
+            .position(|&v| v == OBJECT_KEEN_START)
+            .map(|i| (((i % level.width) as i32) << 12, ((i / level.width) as i32) << 12))
+            .unwrap_or((2 << 12, 2 << 12));
+        let mut keen = Obj::new(kind::KEEN, start.0, start.1, spr::MAP_DOWN, Think::None, Contact::None);
+        keen.base = spr::MAP_DOWN as i32;
+        w.objs.push(keen);
+        // FUN_7cb6: the map camera starts 144 px left of and 48 px above Keen.
+        w.scroll_x = start.0 - 0x9000;
+        w.scroll_y = start.1 - 0x3000;
+        w.clamp_scroll();
+        if let Some((x, y, cx, cy)) = resume {
+            w.objs[0].x = x;
+            w.objs[0].y = y;
+            w.scroll_x = cx;
+            w.scroll_y = cy;
         }
-        let pogo = self.pogo;
+        w.update_box(0);
+        w
+    }
 
-        let p = &mut self.player;
-        p.vx = match (left, right) {
-            (true, false) => -WALK_SPEED,
-            (false, true) => WALK_SPEED,
-            _ => 0.0,
+    /// Put a new object in the first free slot after Keen.
+    fn spawn(&mut self, o: Obj) -> usize {
+        let i = match self.objs.iter().skip(1).position(|s| !s.active) {
+            Some(p) => p + 1,
+            None => {
+                self.objs.push(o.clone());
+                self.objs.len() - 1
+            }
         };
-        if left && !right {
-            p.facing = Facing::Left;
-        } else if right && !left {
-            p.facing = Facing::Right;
-        }
-        if pogo {
-            // Bounce automatically off the ground; holding Jump bounces higher.
-            if p.on_ground {
-                p.vy = if jump { POGO_HIGH } else { POGO_VELOCITY };
-                p.on_ground = false;
-                events.jumped = true;
+        self.objs[i] = o;
+        self.update_box(i);
+        i
+    }
+
+    fn hitbox(&self, sprite: u16) -> [i32; 4] {
+        self.hitboxes.get(sprite as usize).copied().unwrap_or([0; 4])
+    }
+
+    fn update_box(&mut self, i: usize) {
+        let mut o = std::mem::replace(&mut self.objs[i], Obj::new(0, 0, 0, 0, Think::None, Contact::None));
+        self.set_box(&mut o);
+        self.objs[i] = o;
+    }
+
+    fn set_box(&self, o: &mut Obj) {
+        let h = self.hitbox(o.sprite);
+        o.bbox = [o.x + h[0], o.y + h[1], o.x + h[2], o.y + h[3]];
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max_x = (self.width - 22) << 12;
+        let max_y = ((self.height - 15) << 12) + 0x800;
+        self.scroll_x = self.scroll_x.min(max_x).max(0x2000);
+        self.scroll_y = self.scroll_y.min(max_y).max(0x2000);
+    }
+
+    /// Keen's object.
+    pub fn keen(&self) -> &Obj {
+        &self.objs[0]
+    }
+
+    /// Every object, Keen first.
+    pub fn objects(&self) -> &[Obj] {
+        &self.objs
+    }
+
+    /// The camera's top-left corner in pixels.
+    pub fn camera(&self) -> (i32, i32) {
+        (self.scroll_x >> 8, self.scroll_y >> 8)
+    }
+
+    /// Sprites to draw, in the original's order (the last object first, Keen
+    /// on top): (sprite number, x px, y px) in level pixels.
+    pub fn draw_list(&self) -> Vec<(u16, i32, i32)> {
+        self.objs.iter().rev().filter(|o| o.active && o.awake).map(|o| (o.sprite, o.x >> 8, o.y >> 8)).collect()
+    }
+
+    /// Tiles drawn over the sprites this frame (sliding doors, the exit door).
+    pub fn overlays(&self) -> &[(u16, i32, i32)] {
+        &self.overlays
+    }
+
+    /// The screen border colour, while a Vorticon's death flash runs.
+    pub fn border(&self) -> Option<u8> {
+        self.effects.iter().find_map(|e| match e {
+            Effect::Flash { .. } => Some(if (self.tic >> 6) & 1 != 0 { 14 } else { 3 }),
+            _ => None,
+        })
+    }
+
+    /// Whether Keen is in his death sequence.
+    pub fn is_dying(&self) -> bool {
+        self.objs[0].think == Think::KeenDying
+    }
+
+    /// Advance one game frame (6 tics).
+    pub fn step(&mut self, input_bits: u32, level: &mut Level, info: &[TileInfo], inv: &mut Inventory, rng: &mut Rng) -> Events {
+        let mut ev = Events::default();
+        let tics = FRAME_TICS;
+        self.tic = self.tic.wrapping_add(tics as u32);
+        let now = Buttons::from_input(input_bits);
+        let prev = self.prev;
+        self.overlays.clear();
+        {
+            let mut f = Frame { level, info, inv, rng, ev: &mut ev, tics, now, prev };
+            match self.kind {
+                WorldKind::Map => self.map_frame(&mut f),
+                WorldKind::Level => self.level_frame(&mut f),
             }
-        } else if jump_pressed && !pogo_toggle && p.on_ground {
-            p.vy = JUMP_VELOCITY;
-            p.on_ground = false;
-            events.jumped = true;
         }
-        p.vy = (p.vy + GRAVITY).min(MAX_FALL);
-        let dx = p.vx;
-        move_x(&mut p.x, p.y, &mut p.vx, p.w, p.h, dx, level, info);
-        let dy = p.vy;
-        p.on_ground = move_y(p.x, &mut p.y, &mut p.vy, p.w, p.h, dy, level, info);
-        if p.vx != 0.0 && p.on_ground {
-            p.anim = p.anim.wrapping_add(1);
+        self.prev = now;
+        ev
+    }
+
+    // --- the level loop (FUN_4bfb) -------------------------------------------
+
+    fn level_frame(&mut self, f: &mut Frame) {
+        if self.fall_pending {
+            // FUN_433a: after PLUMMETSND, Keen dies where he is.
+            self.fall_pending = false;
+            self.objs[0].think = Think::KeenWalk;
+            let god = std::mem::replace(&mut self.god, false);
+            self.kill_keen(f);
+            self.god = god;
         }
-
-        // --- shooting ---
-        if fire_pressed && self.ammo > 0 {
-            self.ammo -= 1;
-            let p = &self.player;
-            let dir = if p.facing == Facing::Right { 1.0 } else { -1.0 };
-            let sx = if dir > 0.0 { p.x + p.w } else { p.x - 8.0 };
-            self.shots.push(Shot { x: sx, y: p.y + 6.0, vx: dir * SHOT_SPEED, w: 8.0, h: 4.0, life: 110 });
-            events.fired = true;
-            self.shoot_display = 8; // hold the firing pose briefly
-
-        }
-
-        // --- enemies and shots ---
-        let keen = (self.player.x, self.player.y);
-        step_actors(&mut self.actors, level, info, keen);
-        step_shots(&mut self.shots, &mut self.actors, level, info, &mut events);
-
-        // Tank Robots fire a bolt at Keen when he is roughly on their row.
-        for a in self.actors.iter_mut() {
-            if !a.shoots {
+        let (sx, sy) = (self.scroll_x >> 12, self.scroll_y >> 12);
+        let mut i = 0;
+        while i < self.objs.len() {
+            if !self.objs[i].active {
+                i += 1;
                 continue;
             }
-            a.timer = a.timer.saturating_sub(1);
-            if a.timer == 0 {
-                a.timer = 70;
-                if (a.y - keen.1).abs() < T && (a.x - keen.0).abs() < SIGHT_X {
-                    let dir = if keen.0 < a.x { -1.0 } else { 1.0 };
-                    a.facing = if dir < 0.0 { Facing::Left } else { Facing::Right };
-                    let sx = if dir > 0.0 { a.x + a.w } else { a.x - 8.0 };
-                    self.enemy_shots.push(Shot {
-                        x: sx, y: a.y + a.h / 2.0 - 2.0, vx: dir * SHOT_SPEED,
-                        w: 8.0, h: 4.0, life: 150,
-                    });
+            let o = &self.objs[i];
+            let (tx, ty) = (o.x >> 12, o.y >> 12);
+            if !o.awake {
+                if tx > sx - 2 && tx < sx + 0x17 && ty > sy - 2 && ty < sy + 0xc {
+                    self.objs[i].awake = true;
+                } else {
+                    i += 1;
+                    continue;
                 }
-            }
-        }
-        // Advance enemy bolts; a bolt that reaches Keen kills him.
-        step_enemy_shots(&mut self.enemy_shots, &self.player, level, info, &mut events);
-        // Corpses stay on the ground (not removed), so no retain here.
-
-        // --- interactions ---
-        self.scan_tiles(level, info, &mut events);
-        self.detect_doors(level, info, keys, &mut events);
-        for item in events.picked_up.iter().take(events.picked_count).flatten() {
-            if item.1 == 15 {
-                self.ammo += 5; // raygun
-            }
-        }
-        let pb = (self.player.x, self.player.y, self.player.w, self.player.h);
-        let mut push: f32 = 0.0;
-        for a in &self.actors {
-            if a.dead || !overlap(pb.0, pb.1, pb.2, pb.3, a.x, a.y, a.w, a.h) {
+            } else if i != 0 && self.cull(i, sx, sy) {
+                i += 1;
                 continue;
             }
-            if a.lethal {
-                events.died = true;
-            } else if a.pushes {
-                // A Butler Robot shoves Keen along its heading (and can push him
-                // into a pit) instead of harming him directly.
-                push += if a.facing == Facing::Right { 1.5 } else { -1.5 };
-            }
+            self.update_box(i);
+            let mut o = self.objs[i].clone();
+            o.dx = 0;
+            o.dy = 0;
+            self.think(&mut o, f);
+            o.x += o.dx;
+            o.y += o.dy;
+            self.set_box(&mut o);
+            self.objs[i] = o;
+            i += 1;
         }
-        if push != 0.0 && !events.died {
-            let p = &mut self.player;
-            let mut v = 0.0;
-            move_x(&mut p.x, p.y, &mut v, p.w, p.h, push, level, info);
+        self.level_camera();
+        self.contacts(f);
+        if self.objs[0].active && !matches!(self.objs[0].think, Think::KeenDying | Think::KeenExit) {
+            self.keen_tiles(f);
         }
-        if events.died {
-            // Don't die instantly: start the death leap. The life is lost when
-            // the leap finishes (handled at the top of the next steps).
-            self.dying = true;
-            self.death_y0 = self.player.y;
-            self.player.vx = 0.0;
-            self.player.vy = DEATH_JUMP;
-            self.player.on_ground = false;
-            events.death_started = true;
-            events.died = false;
+        self.run_effects(f);
+        if !self.objs[0].active && f.ev.result.is_none() {
+            f.ev.result = Some(LevelResult::Died);
         }
-        events
     }
 
-    /// Overworld movement: free four-directional walking blocked by solid
-    /// tiles, no gravity. Pressing Up or Jump on a level entrance (info-plane
-    /// code 1..=16) chooses that level.
-    fn map_step(&mut self, input: u32, level: &Level, info: &[TileInfo]) -> StepEvents {
-        let mut events = StepEvents::default();
-        let left = input & input::LEFT != 0;
-        let right = input & input::RIGHT != 0;
-        let up = input & input::UP != 0;
-        let down = input & input::DOWN != 0;
-        // Either button held enters a level; Up does not (KEEN1.EXE FUN_a838).
-        let enter = input & (input::JUMP | input::FIRE) != 0;
-        self.prev_input = input;
-
-        let vx = match (left, right) {
-            (true, false) => -WALK_SPEED,
-            (false, true) => WALK_SPEED,
-            _ => 0.0,
-        };
-        let vy = match (up, down) {
-            (true, false) => -WALK_SPEED,
-            (false, true) => WALK_SPEED,
-            _ => 0.0,
-        };
-        // Face the way Keen is walking (horizontal wins over vertical).
-        if vx < 0.0 {
-            self.player.facing = Facing::Left;
-            self.map_dir = 2;
-        } else if vx > 0.0 {
-            self.player.facing = Facing::Right;
-            self.map_dir = 3;
-        } else if vy < 0.0 {
-            self.map_dir = 1;
-        } else if vy > 0.0 {
-            self.map_dir = 0;
+    /// `FUN_3312`: objects outside the level are deleted; far from the screen,
+    /// creatures fall asleep and shots, corpses and debris are deleted.
+    /// Returns true if the object should skip this frame.
+    fn cull(&mut self, i: usize, sx: i32, sy: i32) -> bool {
+        let (w, h) = (self.width, self.height);
+        let o = &mut self.objs[i];
+        if o.x > (w - 2) << 12 || o.x < 0 || o.y > h << 12 {
+            o.active = false;
+            return true;
         }
-        let p = &mut self.player;
-        p.vx = vx;
-        move_x(&mut p.x, p.y, &mut p.vx, p.w, p.h, vx, level, info);
-        p.vy = vy;
-        move_y(p.x, &mut p.y, &mut p.vy, p.w, p.h, vy, level, info);
-        p.on_ground = true; // keep the walking pose, never the jump pose
-        if vx != 0.0 || vy != 0.0 {
-            p.anim = p.anim.wrapping_add(1);
+        if o.y < 0 {
+            o.y = 0;
         }
-
-        // A level entrance under Keen. Gate cells carry bit 15; the level is the
-        // low byte.
-        if enter {
-            let x0 = (p.x / T).floor() as i32;
-            let x1 = ((p.x + p.w - 1.0) / T).floor() as i32;
-            let y0 = (p.y / T).floor() as i32;
-            let y1 = ((p.y + p.h - 1.0) / T).floor() as i32;
-            'find: for cy in y0..=y1 {
-                for cx in x0..=x1 {
-                    if cx < 0 || cy < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
-                        continue;
-                    }
-                    let code = level.objects[(cy as usize) * level.width + cx as usize] & 0xff;
-                    if (1..=16).contains(&code) {
-                        events.enter_level = Some(code as u8);
-                        break 'find;
-                    }
-                }
+        let (tx, ty) = (o.x >> 12, o.y >> 12);
+        if tx < sx - 8 || tx > sx + 0x1c || ty < sy - 8 || ty > sy + 0x12 {
+            if o.kind < 9 {
+                o.awake = false;
+            } else {
+                o.active = false;
             }
+            return true;
         }
-        events
+        false
     }
 
-    /// Open a keycard door when Keen is up against it and holds the matching
-    /// key: records the whole vertical run of door tiles to be cleared.
-    fn detect_doors(&self, level: &Level, info: &[TileInfo], keys: [bool; 4], events: &mut StepEvents) {
-        let p = &self.player;
-        let w = level.width as i32;
-        let h = level.height as i32;
-        let m = 3.0; // reach a few pixels into an adjacent door
-        let x0 = ((p.x - m) / T).floor() as i32;
-        let x1 = ((p.x + p.w - 1.0 + m) / T).floor() as i32;
-        let y0 = ((p.y - m) / T).floor() as i32;
-        let y1 = ((p.y + p.h - 1.0 + m) / T).floor() as i32;
-        for cy in y0..=y1 {
-            for cx in x0..=x1 {
-                let Some(beh) = door_behaviour(level, info, cx, cy) else { continue };
-                if !keys[(beh - 2) as usize] {
+    /// `FUN_3494`: the camera follows Keen's movement outside a dead zone.
+    fn level_camera(&mut self) {
+        let k = &self.objs[0];
+        if matches!(k.think, Think::KeenDying | Think::KeenExit) || !k.active {
+            return;
+        }
+        let (x, y, dx, dy) = (k.x, k.y, k.dx, k.dy);
+        if (dx > 0 && x - self.scroll_x > 0xb000) || (dx < 0 && x - self.scroll_x < 0x9000) {
+            self.scroll_x += dx;
+        }
+        if (dy > 0 && y - self.scroll_y > 0x7000) || (dy < 0 && y - self.scroll_y < 0x3000) {
+            self.scroll_y += dy;
+        }
+        self.clamp_scroll();
+    }
+
+    fn contacts(&mut self, f: &mut Frame) {
+        let n = self.objs.len();
+        for i in 0..n {
+            for j in i + 1..n {
+                let (a, b) = (&self.objs[i], &self.objs[j]);
+                if !(a.active && a.awake && b.active && b.awake) {
                     continue;
                 }
-                // Walk to the top of this door's vertical run, then clear down.
-                let mut top = cy;
-                while top > 0 && door_behaviour(level, info, cx, top - 1) == Some(beh) {
-                    top -= 1;
-                }
-                let mut yy = top;
-                while yy < h && door_behaviour(level, info, cx, yy) == Some(beh) {
-                    let cell = (yy * w + cx) as usize;
-                    let already = events.opened_doors[..events.opened_count].iter().any(|&c| c == Some(cell));
-                    if !already && events.opened_count < events.opened_doors.len() {
-                        events.opened_doors[events.opened_count] = Some(cell);
-                        events.opened_count += 1;
-                    }
-                    yy += 1;
+                let (p, q) = (a.bbox, b.bbox);
+                if p[0] <= q[2] && p[2] >= q[0] && p[1] <= q[3] && p[3] >= q[1] {
+                    self.contact(i, j, f);
+                    self.contact(j, i, f);
                 }
             }
         }
     }
 
-    fn scan_tiles(&self, level: &Level, info: &[TileInfo], events: &mut StepEvents) {
-        let p = &self.player;
-        let x0 = (p.x / T).floor() as i32;
-        let x1 = ((p.x + p.w - 1.0) / T).floor() as i32;
-        let y0 = (p.y / T).floor() as i32;
-        let y1 = ((p.y + p.h - 1.0) / T).floor() as i32;
-        for cy in y0..=y1 {
-            for cx in x0..=x1 {
-                if cx < 0 || cy < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
+    fn kill_keen(&mut self, f: &mut Frame) {
+        if self.god || self.objs[0].think == Think::KeenDying {
+            return;
+        }
+        let k = &mut self.objs[0];
+        k.think = Think::KeenDying;
+        k.contact = Contact::None;
+        k.y += 0x800;
+        k.vx = 0;
+        k.vy = 0;
+        k.timer = 0;
+        k.sprite = spr::KEEN_DEAD;
+        f.ev.sounds.push("KEENDIESND");
+    }
+
+    fn splash(o: &mut Obj, rng: &mut Rng) {
+        o.think = Think::Splash;
+        o.contact = Contact::None;
+        o.timer = 0;
+        o.sprite = if rng.rnd() > 0x80 { spr::SPLASH_R } else { spr::SPLASH_L };
+    }
+
+    fn start_death(o: &mut Obj, frames: i32, sprite: u16) {
+        o.timer = 0;
+        o.aux = frames;
+        o.sprite = sprite;
+        o.think = Think::DeathSequence;
+        o.contact = Contact::None;
+    }
+
+    /// Run `objs[me]`'s contact handler against `objs[other]`.
+    fn contact(&mut self, me: usize, other: usize, f: &mut Frame) {
+        let other_kind = self.objs[other].kind;
+        match self.objs[me].contact {
+            Contact::None => {}
+            Contact::Keen => self.keen_contact(other, f),
+            Contact::Yorp | Contact::Garg => {
+                if other_kind == kind::KEEN_SHOT || other_kind == kind::TANK_SHOT {
+                    let yorp = self.objs[me].contact == Contact::Yorp;
+                    let o = &mut self.objs[me];
+                    Self::start_death(o, 2, if yorp { spr::YORP_CORPSE } else { spr::GARG_CORPSE });
+                    o.vy = -0x50;
+                    f.ev.sounds.push(if yorp { "YORPSCREAM" } else { "GARGSCREAM" });
+                }
+            }
+            Contact::Vorticon => {
+                if other_kind == kind::KEEN_SHOT || other_kind == kind::TANK_SHOT {
+                    let o = &mut self.objs[me];
+                    let hp = o.hp;
+                    o.hp -= 1;
+                    if hp == 0 {
+                        Self::start_death(o, 6, spr::VORT_DIE);
+                        f.ev.sounds.push("vortscream");
+                        self.effects.push(Effect::Flash { t: 0 });
+                    }
+                }
+            }
+            Contact::KeenShot => {
+                if other_kind != kind::KEEN && other_kind != kind::INERT {
+                    Self::splash(&mut self.objs[me], f.rng);
+                    f.ev.sounds.push("SHOTHIT");
+                }
+            }
+            Contact::TankShot => {
+                if other_kind != kind::TANK && other_kind != kind::INERT {
+                    Self::splash(&mut self.objs[me], f.rng);
+                    f.ev.sounds.push("SHOTHIT");
+                }
+            }
+            Contact::IceChunk => {
+                if other_kind == kind::KEEN {
+                    self.objs[me].think = Think::Delete;
+                }
+            }
+            Contact::Chain => {
+                if other_kind == kind::KEEN_SHOT {
+                    let (cx, cy) = (self.objs[me].x >> 12, self.objs[me].y >> 12);
+                    Self::splash(&mut self.objs[me], f.rng);
+                    self.effects.push(Effect::Block { cx, y: cy + 1, last: self.tic >> 5, steps: 0 });
+                    if let Some(v) = self.objs.iter_mut().rev().find(|o| o.active && o.kind == kind::VORTICON) {
+                        Self::start_death(v, 6, spr::VORT_DIE);
+                        f.ev.sounds.push("vortscream");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `FUN_464b`: Keen touching another object.
+    fn keen_contact(&mut self, other: usize, f: &mut Frame) {
+        let o = self.objs[other].clone();
+        match o.kind {
+            kind::YORP => {
+                if o.think == Think::YorpStun {
+                    return;
+                }
+                let k = &mut self.objs[0];
+                if k.vy > 0 && k.y + 0x800 <= o.y {
+                    k.vy = 0;
+                    if matches!(k.think, Think::KeenAir) {
+                        k.think = Think::KeenWalk;
+                    }
+                    let y = &mut self.objs[other];
+                    y.think = Think::YorpStun;
+                    y.timer = 0;
+                    f.ev.sounds.push("YORPBOPSND");
+                } else {
+                    k.vy = 0;
+                    k.vx = if o.vx > 0 { 0xf0 } else { -0xf0 };
+                    f.ev.sounds.push("YORPBUMPSND");
+                }
+            }
+            kind::GARG | kind::VORTICON => self.kill_keen(f),
+            kind::TANK_SHOT => {
+                if self.objs[0].think == Think::KeenFrozen {
+                    self.objs[0].timer = 0;
+                } else {
+                    self.kill_keen(f);
+                }
+            }
+            kind::BUTLER | kind::TANK => {
+                let k = &mut self.objs[0];
+                k.vy = 0;
+                k.vx = if o.vx > 0 { 0xf0 } else { -0xf0 };
+                f.ev.sounds.push("YORPBUMPSND");
+            }
+            kind::ICE_CHUNK => {
+                let k = &mut self.objs[0];
+                if k.think == Think::KeenDying {
+                    return;
+                }
+                k.think = Think::KeenFrozen;
+                k.vx = o.vx;
+                k.vy = o.vy;
+                k.timer = 800;
+                f.ev.sounds.push("keencicle");
+            }
+            _ => {}
+        }
+    }
+
+    // --- thinks ----------------------------------------------------------------
+
+    fn think(&mut self, o: &mut Obj, f: &mut Frame) {
+        let tics = f.tics;
+        let anim16 = (self.tic >> 4) as i32;
+        let keen_x = self.objs[0].x;
+        match o.think {
+            Think::None => {}
+            Think::Delete => o.active = false,
+            Think::KeenWalk => self.keen_walk(o, f),
+            Think::KeenWindup => self.keen_windup(o, f),
+            Think::KeenAir => self.keen_air(o, f),
+            Think::KeenPogoAir => self.keen_pogo_air(o, f),
+            Think::KeenPogoGround => self.keen_pogo_ground(o, f),
+            Think::KeenShoot => self.keen_shoot(o, f),
+            Think::KeenFrozen => {
+                o.sprite = spr::KEEN_ICE + ((self.tic >> 5) & 1) as u16;
+                o.timer -= tics;
+                if o.timer < 0 {
+                    o.sprite = spr::KEEN_MELT;
+                }
+                if o.timer < -50 {
+                    o.think = Think::KeenWalk;
+                }
+                gravity(o, tics);
+                integrate(o, f.level, f.info, tics);
+                self.clamp_keen(o, f);
+            }
+            Think::KeenDying => {
+                o.timer += tics;
+                if o.timer >= 200 && o.timer < 1000 {
+                    o.timer = 1000;
+                    o.vx = f.rng.rnd() - 128;
+                    o.vy = -400;
+                }
+                o.sprite = spr::KEEN_DEAD + ((self.tic >> 4) & 1) as u16;
+                o.dx = o.vx * tics;
+                o.dy = o.vy * tics;
+                if o.bbox[3] < self.scroll_y {
+                    o.active = false;
+                }
+            }
+            Think::KeenExit => {
+                o.dx = 0x3c * tics;
+                o.sprite = spr::KEEN_WALK_R + (anim16 & 3) as u16;
+                let (x, y) = (o.timer, o.aux);
+                self.overlays.extend([
+                    (0xa0, (x - 2) * 16, y * 16),
+                    (0xa0, (x - 2) * 16, y * 16 + 16),
+                    (BLANK_TILE, (x - 1) * 16, y * 16),
+                    (BLANK_TILE, (x - 1) * 16, y * 16 + 16),
+                ]);
+                if x << 12 <= o.x {
+                    o.active = false;
+                    f.ev.result = Some(LevelResult::Done);
+                }
+            }
+            Think::YorpWalk => {
+                if o.vy == 0 {
+                    if f.rng.rnd() < tics {
+                        o.vy = -f.rng.upto(0x80);
+                    } else if f.rng.rnd() < tics {
+                        o.think = Think::YorpLook;
+                        o.timer = 0;
+                    }
+                }
+                o.sprite = if o.vx < 1 { spr::YORP_LEFT } else { spr::YORP_RIGHT } + (anim16 & 1) as u16;
+                gravity(o, tics);
+                let hit = integrate(o, f.level, f.info, tics);
+                Self::bounce(o, hit, 0x3c);
+            }
+            Think::YorpLook => {
+                o.vx = 0;
+                o.sprite = spr::YORP_STAND + ((self.tic >> 5) & 3) as u16;
+                o.timer += tics;
+                if o.timer > 199 {
+                    o.vx = if o.x >= keen_x { -0x3c } else { 0x3c };
+                    o.think = Think::YorpWalk;
+                }
+                gravity(o, tics);
+                integrate(o, f.level, f.info, tics);
+            }
+            Think::YorpStun => {
+                o.sprite = spr::YORP_STUN + (anim16 & 1) as u16;
+                o.vx = 0;
+                o.timer += tics;
+                if o.timer > 799 {
+                    o.timer = 0;
+                    o.think = Think::YorpLook;
+                }
+                gravity(o, tics);
+                integrate(o, f.level, f.info, tics);
+            }
+            Think::GargLook => {
+                o.vx = 0;
+                o.sprite = spr::GARG_STAND + ((self.tic >> 5) & 3) as u16;
+                o.timer += tics;
+                gravity(o, tics);
+                integrate(o, f.level, f.info, tics);
+                if o.timer > 0x4f {
+                    let speed = if o.y + 0x800 == self.objs[0].y { 0xdc } else { 0x3c };
+                    o.vx = if keen_x < o.x { -speed } else { speed };
+                    o.think = Think::GargWalk;
+                    o.timer = 0;
+                }
+            }
+            Think::GargWalk => {
+                if o.vy == 0 && o.vx.abs() < 0xdc && f.rng.rnd() < tics {
+                    o.think = Think::GargLook;
+                    o.timer = 0;
+                }
+                o.sprite = if o.vx < 1 { spr::GARG_LEFT } else { spr::GARG_RIGHT } + (anim16 & 1) as u16;
+                gravity(o, tics);
+                let hit = integrate(o, f.level, f.info, tics);
+                Self::bounce(o, hit, 0x3c);
+                if hit & LANDED == 0 {
+                    if o.vx.abs() == 0xdc && o.timer == 0 {
+                        o.timer = 1;
+                        o.vy = -200;
+                    }
+                } else if o.think == Think::GargWalk {
+                    o.timer = 0;
+                }
+            }
+            Think::VortWalk => {
+                o.sprite = if o.vx < 1 { spr::VORT_LEFT } else { spr::VORT_RIGHT } + (anim16 & 3) as u16;
+                if f.rng.rnd() < 2 * tics {
+                    o.vy = -f.rng.upto(300);
+                    o.think = Think::VortJump;
+                } else if f.rng.rnd() < 2 * tics {
+                    o.vx = match o.vx {
+                        0x5a => 0x78,
+                        0x78 => 0x5a,
+                        -0x5a => -0x78,
+                        -0x78 => -0x5a,
+                        v => v,
+                    };
+                }
+                gravity(o, tics);
+                let hit = integrate(o, f.level, f.info, tics);
+                Self::bounce(o, hit, 0x5a);
+            }
+            Think::VortJump => {
+                o.sprite = if o.vx < 1 { spr::VORT_JUMP_R } else { spr::VORT_JUMP_L };
+                gravity(o, tics);
+                let hit = integrate(o, f.level, f.info, tics);
+                if hit & LANDED != 0 {
+                    o.think = Think::VortLook;
+                    o.timer = 0;
+                }
+                Self::bounce(o, hit, 0x5a);
+            }
+            Think::VortLook => {
+                o.vx = 0;
+                o.sprite = spr::VORT_STAND + ((self.tic >> 5) & 3) as u16;
+                o.timer += tics;
+                if o.timer > 0x4f {
+                    o.vx = if keen_x < o.x { -0x5a } else { 0x5a };
+                    o.think = Think::VortWalk;
+                }
+                gravity(o, tics);
+                integrate(o, f.level, f.info, tics);
+            }
+            Think::ButlerWalk => {
+                o.sprite = if o.vx < 1 { spr::BUTLER_B } else { spr::BUTLER_A } + ((self.tic >> 5) & 3) as u16;
+                gravity(o, tics);
+                let hit = integrate(o, f.level, f.info, tics);
+                if hit & LANDED == 0 {
+                    // About to walk off a ledge: back off and turn round.
+                    o.dx *= -2;
+                    o.dy = 0;
+                    o.vy = 0;
+                    o.aux = -o.vx;
+                    Self::turn(o, Think::ButlerTurn);
+                }
+                if hit & HIT_RIGHT != 0 {
+                    o.aux = -0x5a;
+                    Self::turn(o, Think::ButlerTurn);
+                }
+                if hit & HIT_LEFT != 0 {
+                    o.aux = 0x5a;
+                    Self::turn(o, Think::ButlerTurn);
+                }
+            }
+            Think::ButlerTurn => {
+                o.timer += tics;
+                if o.timer > 0x32 {
+                    o.think = Think::ButlerWalk;
+                    o.vx = o.aux;
+                }
+                o.sprite = spr::BUTLER_STAND + ((self.tic >> 5) & 1) as u16;
+                gravity(o, tics);
+                integrate(o, f.level, f.info, tics);
+            }
+            Think::TankFall => {
+                gravity(o, tics);
+                if integrate(o, f.level, f.info, tics) & LANDED != 0 {
+                    o.think = Think::TankWalk;
+                }
+            }
+            Think::TankWalk => {
+                o.sprite = if o.vx < 1 { spr::TANK_B } else { spr::TANK_A } + ((self.tic >> 3) & 3) as u16;
+                if f.rng.rnd() < tics {
+                    o.think = Think::TankFire;
+                    o.timer = 0;
+                    o.aux = 0;
+                    o.aux2 = o.vx;
+                    o.vx = 0;
+                }
+                gravity(o, tics);
+                let hit = integrate(o, f.level, f.info, tics);
+                o.vy = 0;
+                o.dy = 0;
+                if hit & LANDED == 0 {
+                    let moving_right = o.sprite < spr::TANK_B;
+                    o.dx = if moving_right { -0xb4 } else { 0xb4 } * tics;
+                    o.aux = if moving_right { -0x5a } else { 0x5a };
+                    Self::turn(o, Think::TankTurn);
+                } else {
+                    if hit & HIT_RIGHT != 0 {
+                        o.aux = -0x5a;
+                        Self::turn(o, Think::TankTurn);
+                    }
+                    if hit & HIT_LEFT != 0 {
+                        o.aux = 0x5a;
+                        Self::turn(o, Think::TankTurn);
+                    }
+                }
+            }
+            Think::TankTurn => {
+                o.timer += tics;
+                o.sprite = spr::TANK_STAND + (anim16 & 1) as u16;
+                if o.timer > 0x32 {
+                    o.think = Think::TankWalk;
+                    o.vx = o.aux;
+                }
+            }
+            Think::TankFire => {
+                o.timer += tics;
+                if o.aux == 0 && o.timer > 0x50 {
+                    f.ev.sounds.push("TANKFIRE");
+                    let vx = if o.aux2 < 0 { -0x15e } else { 0x15e };
+                    self.spawn_shot(kind::TANK_SHOT, o.x, o.y + 0x500, vx, f);
+                    o.aux = 1;
+                }
+                if o.timer > 0x78 {
+                    o.aux = if keen_x < o.x { -0x5a } else { 0x5a };
+                    o.timer = 0;
+                    o.think = Think::TankTurn;
+                }
+            }
+            Think::ShotFly => {
+                if integrate(o, f.level, f.info, tics) != 0 {
+                    f.ev.sounds.push("SHOTHIT");
+                    o.kind = kind::NEW_SPLASH;
+                    Self::splash(o, f.rng);
+                }
+            }
+            Think::Splash => {
+                o.kind = kind::INERT;
+                o.timer += tics;
+                if o.timer > 20 {
+                    o.active = false;
+                }
+            }
+            Think::DeathSequence => {
+                o.kind = kind::INERT;
+                o.timer += tics;
+                if o.timer > 0x28 {
+                    o.timer -= 0x28;
+                    o.sprite += 1;
+                    o.aux -= 1;
+                    if o.aux <= 1 {
+                        o.think = Think::Corpse;
+                    }
+                }
+                o.vx = 0;
+                gravity(o, tics);
+                integrate(o, f.level, f.info, tics);
+            }
+            Think::Corpse => {
+                gravity(o, tics);
+                integrate(o, f.level, f.info, tics);
+            }
+            Think::IceFly => {
+                if integrate(o, f.level, f.info, tics) != 0 {
+                    o.active = false;
+                    f.ev.sounds.push("CHUNKSMASH");
+                    for (vx, vy) in [(300, 300), (300, -300), (-300, 300), (-300, -300)] {
+                        let mut c = Obj::new(kind::FRAGMENT, o.x, o.y, spr::ICE_CHUNK, Think::Fragment, Contact::None);
+                        c.vx = vx;
+                        c.vy = vy;
+                        self.spawn(c);
+                    }
+                }
+            }
+            Think::Fragment => {
+                o.timer += tics;
+                if o.timer < 0x3d {
+                    gravity(o, tics);
+                    o.dx += o.vx * tics;
+                    o.dy += o.vy * tics;
+                } else {
+                    o.active = false;
+                }
+            }
+        }
+    }
+
+    /// Turn round at a wall: x velocity after a wall on that side.
+    fn bounce(o: &mut Obj, hit: u8, speed: i32) {
+        if hit & HIT_RIGHT != 0 {
+            o.vx = -speed;
+        }
+        if hit & HIT_LEFT != 0 {
+            o.vx = speed;
+        }
+    }
+
+    fn turn(o: &mut Obj, think: Think) {
+        o.think = think;
+        o.vx = 0;
+        o.timer = 0;
+    }
+
+    /// Spawn a raygun or tank shot; it splashes at once if it starts in a wall.
+    fn spawn_shot(&mut self, k: u8, x: i32, y: i32, vx: i32, f: &mut Frame) {
+        let (sprite, contact) = if k == kind::KEEN_SHOT { (spr::KEEN_SHOT, Contact::KeenShot) } else { (spr::TANK_SHOT, Contact::TankShot) };
+        let mut o = Obj::new(k, x, y, sprite, Think::ShotFly, contact);
+        o.vx = vx;
+        let (tx, ty) = (x >> 12, (y - if k == kind::KEEN_SHOT { 0x900 } else { 0x500 }) >> 12);
+        let in_wall = if vx > 0 {
+            info_of(f.info, tile_at(f.level, tx + 1, ty + 1)).right != 0
+        } else {
+            info_of(f.info, tile_at(f.level, tx, ty + 1)).left != 0
+        };
+        if in_wall {
+            f.ev.sounds.push("SHOTHIT");
+            o.kind = kind::NEW_SPLASH;
+            Self::splash(&mut o, f.rng);
+        }
+        self.spawn(o);
+    }
+
+    // --- Keen's think states -------------------------------------------------
+
+    /// Steer with acceleration `n`; returns the direction, as "none" (8) when
+    /// pushing against the motion so that friction then applies.
+    fn steer(o: &mut Obj, b: Buttons, n: i32, tics: i32) -> u8 {
+        let mut dir = b.dir;
+        if b.rightish() {
+            accel_x(o, n, tics);
+            if o.vx < 0 {
+                dir = 8;
+            }
+        } else if b.leftish() {
+            accel_x(o, -n, tics);
+            if o.vx > 0 {
+                dir = 8;
+            }
+        }
+        dir
+    }
+
+    fn friction(o: &mut Obj, n: i32, tics: i32) {
+        if o.vx > 0 {
+            accel_x(o, -n, tics);
+            if o.vx < 0 {
+                o.vx = 0;
+            }
+        } else if o.vx < 0 {
+            accel_x(o, n, tics);
+            if o.vx > 0 {
+                o.vx = 0;
+            }
+        }
+    }
+
+    fn start_windup(&self, o: &mut Obj) {
+        o.aux2 = o.vx;
+        o.vx = 0;
+        o.aux = 0;
+        o.timer = 0;
+        o.base = if self.facing < 0 { spr::KEEN_JUMP_L } else { spr::KEEN_JUMP_R };
+        o.think = Think::KeenWindup;
+    }
+
+    fn start_shoot(&self, o: &mut Obj) {
+        o.dx = 0;
+        o.aux = 0;
+        o.timer = 0;
+        o.think = Think::KeenShoot;
+        o.sprite = if self.facing <= 0 { spr::KEEN_SHOOT_L } else { spr::KEEN_SHOOT_R };
+    }
+
+    /// Both buttons newly pressed.
+    fn fire_pressed(f: &Frame) -> bool {
+        f.now.b1 && f.now.b2 && !f.prev.b1 && !f.prev.b2
+    }
+
+    /// The floor under Keen: 1 normal, 2 slippery, 3 ice.
+    fn floor_type(o: &Obj, f: &Frame) -> u16 {
+        let row = (o.bbox[3] >> 12) + 1;
+        let mut floor = 1;
+        for c in o.bbox[0] >> 12..=o.bbox[2] >> 12 {
+            let top = info_of(f.info, tile_at(f.level, c, row)).top;
+            if top > 1 {
+                floor = top;
+            }
+        }
+        floor
+    }
+
+    /// `FUN_33e1`: keep Keen inside the level; falling out kills him.
+    fn clamp_keen(&mut self, o: &mut Obj, f: &mut Frame) {
+        let (nx, ny) = (o.x + o.dx, o.y + o.dy);
+        if nx < 0x2008 {
+            o.dx = 0x2008 - o.x;
+            o.vx = 0;
+        }
+        if nx > (self.width - 3) << 12 {
+            o.dx = ((self.width - 3) << 12) - o.x;
+            o.vx = 0;
+        }
+        if ny < 0x2000 {
+            o.dy = 0x2000 - o.y;
+            o.vy = 0;
+        }
+        if ny > self.height << 12 && !self.fall_pending && o.think != Think::KeenDying {
+            if self.god {
+                o.dy = 0;
+                o.vy = -400;
+                return;
+            }
+            f.ev.sounds.push("PLUMMETSND");
+            f.ev.wait_for_sound = true;
+            self.fall_pending = true;
+        }
+    }
+
+    fn keen_walk(&mut self, o: &mut Obj, f: &mut Frame) {
+        let tics = f.tics;
+        let anim16 = (self.tic >> 4) as i32;
+        let floor = Self::floor_type(o, f);
+        let mut dir = f.now.dir;
+        if floor < 3 {
+            dir = Self::steer(o, f.now, 2, tics);
+        }
+        if floor == 1 && dir == 8 {
+            Self::friction(o, 3, tics);
+        }
+        if floor == 3 {
+            if self.facing > 0 {
+                o.vx = 0xb4;
+            } else if self.facing < 0 {
+                o.vx = -0xb4;
+            }
+        }
+        let step = if floor < 3 { (anim16 & 3) as u16 } else { 0 };
+        o.sprite = if o.vx == 0 {
+            if self.facing < 0 {
+                spr::KEEN_WALK_L
+            } else {
+                spr::KEEN_WALK_R
+            }
+        } else if o.vx < 0 {
+            spr::KEEN_WALK_L + step
+        } else {
+            spr::KEEN_WALK_R + step
+        };
+        if o.vx != 0 {
+            self.facing = o.vx;
+            if anim16 & 1 != 0 && floor < 3 && (self.tic.wrapping_sub(f.tics as u32) >> 4) & 1 == 0 {
+                f.ev.sounds.push(if (anim16 >> 1) & 1 != 0 { "KEENWLK2SND" } else { "KEENWALKSND" });
+            }
+        }
+        gravity(o, tics);
+        let hit = integrate(o, f.level, f.info, tics);
+        self.clamp_keen(o, f);
+        if hit & (HIT_LEFT | HIT_RIGHT) != 0 && anim16 & 1 != 0 {
+            f.ev.sounds.push("KEENBLOKSND");
+        }
+        if hit & LANDED == 0 {
+            o.think = Think::KeenAir;
+            return;
+        }
+        if f.now.b1 && !f.now.b2 {
+            self.start_windup(o);
+        }
+        if f.now.b2 && !f.prev.b2 && !f.now.b1 && f.inv.pogo {
+            o.timer = 0;
+            o.aux = o.vx;
+            o.vx = 0;
+            // The base sprite is left over from the last jump, so the first
+            // compressed frame shows a jump or walk frame, as in the original.
+            o.think = Think::KeenPogoGround;
+        }
+        if f.now.b1 && f.now.b2 && !(f.prev.b1 && f.prev.b2) {
+            self.start_shoot(o);
+        }
+    }
+
+    fn keen_windup(&mut self, o: &mut Obj, f: &mut Frame) {
+        let tics = f.tics;
+        o.sprite = (o.base + (o.timer / 6).min(5)) as u16;
+        if !f.now.b1 {
+            if o.timer < 12 {
+                o.timer = 24 - o.timer;
+            }
+        } else {
+            o.aux = (o.aux + 6 * tics).min(216);
+        }
+        if f.now.rightish() {
+            o.aux2 = (o.aux2 + 2 * tics).min(0x78);
+        } else if f.now.leftish() {
+            o.aux2 = (o.aux2 - 2 * tics).max(-0x78);
+        }
+        o.vx = 0;
+        o.timer += tics;
+        if o.timer > 35 {
+            o.think = Think::KeenAir;
+            o.vy -= o.aux;
+            o.vx = o.aux2;
+            f.ev.sounds.push("KEENJUMPSND");
+        }
+        gravity(o, tics);
+        integrate(o, f.level, f.info, tics);
+        self.clamp_keen(o, f);
+        if f.now.b1 && f.now.b2 {
+            self.start_shoot(o);
+        }
+    }
+
+    fn keen_air(&mut self, o: &mut Obj, f: &mut Frame) {
+        let tics = f.tics;
+        let anim16 = (self.tic >> 4) as i32;
+        if Self::steer(o, f.now, 2, tics) == 8 {
+            Self::friction(o, 1, tics);
+        }
+        if o.vx != 0 {
+            self.facing = o.vx;
+        }
+        o.sprite = if self.facing < 0 { spr::KEEN_JUMP_L6 } else { spr::KEEN_JUMP_R6 };
+        gravity(o, tics);
+        let hit = integrate(o, f.level, f.info, tics);
+        if hit & (HIT_LEFT | HIT_RIGHT) != 0 && anim16 & 1 != 0 {
+            f.ev.sounds.push("KEENBLOKSND");
+        }
+        self.clamp_keen(o, f);
+        if hit & LANDED != 0 {
+            o.think = Think::KeenWalk;
+            f.ev.sounds.push("KEENLANDSND");
+            return;
+        }
+        if hit & HIT_CEILING != 0 {
+            f.ev.sounds.push("BUMPHEADSND");
+        }
+        if f.now.b2 && !f.prev.b2 && !f.now.b1 && f.inv.pogo {
+            o.think = Think::KeenPogoAir;
+        }
+        if Self::fire_pressed(f) {
+            self.start_shoot(o);
+        }
+    }
+
+    fn keen_pogo_air(&mut self, o: &mut Obj, f: &mut Frame) {
+        let tics = f.tics;
+        let anim16 = (self.tic >> 4) as i32;
+        Self::steer(o, f.now, 1, tics);
+        if f.now.b1 && o.vy < 0 {
+            accel_y(o, 200, -1, tics);
+        }
+        if self.god && f.now.b1 {
+            o.vy = -200;
+        }
+        if o.vx != 0 {
+            self.facing = o.vx;
+        }
+        o.base = if self.facing < 0 { spr::KEEN_POGO_L } else { spr::KEEN_POGO_R };
+        o.sprite = o.base as u16;
+        gravity(o, tics);
+        let hit = integrate(o, f.level, f.info, tics);
+        if hit & (HIT_LEFT | HIT_RIGHT) != 0 && anim16 & 1 != 0 {
+            f.ev.sounds.push("KEENBLOKSND");
+        }
+        self.clamp_keen(o, f);
+        if hit & LANDED != 0 {
+            o.think = Think::KeenPogoGround;
+            o.timer = 0;
+            o.aux = o.vx;
+            o.vx = 0;
+        }
+        if hit & HIT_CEILING != 0 {
+            f.ev.sounds.push("BUMPHEADSND");
+        }
+        if f.now.b2 && !f.prev.b2 && !f.now.b1 {
+            o.think = Think::KeenAir;
+        }
+        if f.now.b1 && f.now.b2 {
+            self.start_shoot(o);
+        }
+    }
+
+    fn keen_pogo_ground(&mut self, o: &mut Obj, f: &mut Frame) {
+        let tics = f.tics;
+        o.vx = 0;
+        o.dx = 0;
+        o.sprite = (o.base + 1) as u16;
+        o.timer += tics;
+        if o.timer > 22 {
+            o.think = Think::KeenPogoAir;
+            o.vy -= 200;
+            o.vx = o.aux;
+            f.ev.sounds.push("KEENJUMPSND");
+        }
+        if f.now.b2 && !f.prev.b2 && !f.now.b1 {
+            o.think = Think::KeenWalk;
+            o.vx = o.aux;
+        }
+        if f.now.b1 && f.now.b2 {
+            self.start_shoot(o);
+        }
+        // No gravity while compressed.
+        integrate(o, f.level, f.info, tics);
+    }
+
+    fn keen_shoot(&mut self, o: &mut Obj, f: &mut Frame) {
+        let tics = f.tics;
+        o.timer += tics;
+        if o.aux == 0 && o.timer > 1 {
+            if f.inv.ammo == 0 {
+                f.ev.sounds.push("GUNCLICK");
+            } else {
+                f.ev.sounds.push("KEENFIRESND");
+                f.inv.ammo -= 1;
+                let vx = if self.facing > 0 { 0x190 } else { -0x190 };
+                self.spawn_shot(kind::KEEN_SHOT, o.x, o.y + 0x900, vx, f);
+            }
+            o.aux = 1;
+        }
+        if o.timer > 35 && !f.now.b1 && !f.now.b2 {
+            o.think = Think::KeenWalk;
+        }
+        Self::friction(o, 1, tics);
+        gravity(o, tics);
+        integrate(o, f.level, f.info, tics);
+        self.clamp_keen(o, f);
+    }
+
+    // --- Keen's tile handler (FUN_4378) -----------------------------------------
+
+    fn keen_tiles(&mut self, f: &mut Frame) {
+        let [left, top, right, bottom] = self.objs[0].bbox;
+        for x in left >> 12..=right >> 12 {
+            for y in top >> 12..=bottom >> 12 {
+                if x < 0 || y < 0 || x >= self.width || y >= self.height {
                     continue;
                 }
-                let cell = (cy as usize) * level.width + cx as usize;
-                let Some(ti) = info.get(level.tiles[cell] as usize) else { continue };
-                match ti.behaviour {
-                    1 => events.died = true,
-                    17 => events.reached_exit = true,
-                    b @ (6..=16 | 18..=21) => {
-                        if events.picked_count < events.picked_up.len() {
-                            events.picked_up[events.picked_count] = Some((cell, b));
-                            events.picked_count += 1;
+                let tile = tile_at(f.level, x, y);
+                let beh = info_of(f.info, tile).behaviour;
+                let i = y as usize * f.level.width + x as usize;
+                match beh {
+                    1 => self.kill_keen(f),
+                    2..=5 => {
+                        let key = (beh - 2) as usize;
+                        if f.inv.keys[key] {
+                            self.open_door(x, y, beh, f);
+                        } else {
+                            // Locked: push Keen back onto the tile grid.
+                            let k = &mut self.objs[0];
+                            k.x = if k.dx < 0 { (k.x + 0xfff) & !0xfff } else { k.x & !0xfff };
+                            k.vx = 0;
+                            let mut k = k.clone();
+                            self.set_box(&mut k);
+                            self.objs[0] = k;
                         }
                     }
+                    6..=10 => {
+                        f.ev.points.push([500, 100, 200, 1000, 5000][(beh - 6) as usize]);
+                        f.ev.sounds.push("GOTBONUSSND");
+                        f.level.tiles[i] = BLANK_TILE;
+                    }
+                    11..=14 => {
+                        f.inv.parts[(beh - 11) as usize] = true;
+                        f.ev.points.push(10000);
+                        f.ev.sounds.push("GOTPARTSND");
+                        f.level.tiles[i] = BLANK_TILE;
+                    }
+                    15 => {
+                        f.inv.ammo += 5;
+                        f.ev.sounds.push("GOTITEMSND");
+                        f.level.tiles[i] = BLANK_TILE;
+                    }
+                    16 => {
+                        f.inv.pogo = true;
+                        f.ev.sounds.push("GOTITEMSND");
+                        f.level.tiles[i] = BLANK_TILE;
+                    }
+                    17 => {
+                        let k = &mut self.objs[0];
+                        if k.think == Think::KeenWalk {
+                            f.ev.sounds.push("LVLDONESND");
+                            k.think = Think::KeenExit;
+                            k.contact = Contact::None;
+                            k.vx = 0;
+                            k.vy = 0;
+                            // The exit door is the first exit column Keen
+                            // touches; he walks to two tiles past it.
+                            k.timer = x + 2;
+                            k.aux = y - if info_of(f.info, tile_at(f.level, x, y - 1)).behaviour == 17 { 1 } else { 0 };
+                            return;
+                        }
+                    }
+                    18..=21 => {
+                        f.inv.keys[(beh - 18) as usize] = true;
+                        f.ev.sounds.push("GETCARDSND");
+                        f.level.tiles[i] = BLANK_TILE;
+                    }
+                    22 => {
+                        f.ev.statue = true;
+                        f.level.tiles[i] = if self.level_no == 11 { 0x1b2 } else { 0x13b };
+                    }
+                    24 if f.ev.result.is_none() => f.ev.result = Some(LevelResult::Teleport),
                     _ => {}
                 }
             }
         }
     }
 
-    fn respawn(&mut self) {
-        let p = &mut self.player;
-        p.x = self.spawn_x;
-        p.y = self.spawn_y;
-        p.vx = 0.0;
-        p.vy = 0.0;
-        p.on_ground = false;
-        p.alive = true;
-        self.shots.clear();
-        self.enemy_shots.clear();
-    }
-
-    /// Whether Keen is mid death-leap (the shell freezes the camera).
-    pub fn is_dying(&self) -> bool {
-        self.dying
-    }
-
-    pub fn sprite_name(&self) -> String {
-        let p = &self.player;
-        if self.dying {
-            // Keen's two-frame "shocked and falling" death pose.
-            return format!("KEENISDEAD{}", (p.anim / 6) % 2 + 1);
+    /// `FUN_2862`: open a keycard door. Exactly two cells open; the key is
+    /// used up and the door slides down behind the floor.
+    fn open_door(&mut self, x: i32, y: i32, beh: i16, f: &mut Frame) {
+        f.ev.sounds.push("DOOROPENSND");
+        let y = if info_of(f.info, tile_at(f.level, x, y - 1)).behaviour == beh { y - 1 } else { y };
+        self.effects.push(Effect::Door {
+            x,
+            y,
+            timer: 0,
+            tile: tile_at(f.level, x, y),
+            below2: tile_at(f.level, x, y + 2),
+            below3: tile_at(f.level, x, y + 3),
+        });
+        f.inv.keys[(beh - 2) as usize] = false;
+        let w = f.level.width;
+        for row in [y, y + 1] {
+            if row >= 0 && (row as usize) < f.level.height {
+                f.level.tiles[row as usize * w + x as usize] = BLANK_TILE;
+            }
         }
-        // On the overworld, use the dedicated four-direction map sprites.
-        if self.kind == WorldKind::Map {
-            let d = match self.map_dir {
-                1 => 'U',
-                2 => 'L',
-                3 => 'R',
-                _ => 'D',
+    }
+
+    // --- effects (DS:7d62) ---------------------------------------------------------
+
+    fn run_effects(&mut self, f: &mut Frame) {
+        let (sx, sy) = (self.scroll_x >> 12, self.scroll_y >> 12);
+        let tic = self.tic;
+        let mut spawns = Vec::new();
+        let mut keep = Vec::with_capacity(self.effects.len());
+        for mut e in std::mem::take(&mut self.effects) {
+            let alive = match &mut e {
+                Effect::Door { x, y, timer, tile, below2, below3 } => {
+                    *timer += f.tics;
+                    let off = (*timer / 5).min(32);
+                    let (px, py) = (*x * 16, *y * 16);
+                    self.overlays.extend([(*tile, px, py + off), (*tile + 1, px, py + 16 + off), (*below2, px, py + 32), (*below3, px, py + 48)]);
+                    *timer / 5 <= 32
+                }
+                Effect::Cannon { x, y, dir, last } => {
+                    if tic >> 7 != *last {
+                        *last = tic >> 7;
+                        if *x > sx - 4 && *x < sx + 0x18 && *y > sy - 4 && *y < sy + 0xe {
+                            f.ev.sounds.push("CANNONFIRE");
+                            let (ox, vx, vy) = match dir {
+                                0 => (0x1000, 200, -200),
+                                1 => (0, 0, -200),
+                                2 => (0, 0, 200),
+                                _ => (0, -200, -200),
+                            };
+                            let mut c = Obj::new(kind::ICE_CHUNK, (*x << 12) + ox, *y << 12, spr::ICE_SHOT, Think::IceFly, Contact::IceChunk);
+                            c.vx = vx;
+                            c.vy = vy;
+                            spawns.push(c);
+                        }
+                    }
+                    true
+                }
+                Effect::Block { cx, y, last, steps } => {
+                    if tic >> 5 != *last {
+                        *last = tic >> 5;
+                        let w = f.level.width as i32;
+                        let h = f.level.height as i32;
+                        for c in *cx - 4..=*cx + 4 {
+                            let side = if c == *cx - 4 {
+                                0
+                            } else if c == *cx + 4 {
+                                2
+                            } else {
+                                1
+                            };
+                            for (row, tile) in [(*y, 0x9b), (*y + 1, 0x1dc + side), (*y + 2, 0x1e9 + side)] {
+                                if c >= 0 && c < w && row >= 0 && row < h {
+                                    f.level.tiles[(row * w + c) as usize] = tile;
+                                }
+                            }
+                        }
+                        *y += 1;
+                        *steps += 1;
+                    }
+                    *steps < 4
+                }
+                Effect::Flash { t } => {
+                    *t += f.tics;
+                    *t <= 300
+                }
             };
-            let frame = if p.vx != 0.0 || p.vy != 0.0 { (p.anim / 6) % 4 + 1 } else { 1 };
-            return format!("MAPKEEN{d}{frame}");
-        }
-        let dir = match p.facing {
-            Facing::Right => 'R',
-            Facing::Left => 'L',
-        };
-        // Briefly strike the firing pose after a shot (while on the ground).
-        if self.shoot_display > 0 && p.on_ground {
-            return format!("KEENSHOOT{dir}");
-        }
-        // On the pogo stick Keen holds a two-frame bouncing pose.
-        if self.pogo {
-            return format!("KEENPOGO{dir}{}", (p.anim / 6) % 2 + 1);
-        }
-        if !p.on_ground {
-            format!("KEENJUMP{dir}{}", if p.vy < 0.0 { 1 } else { 4 })
-        } else if p.vx != 0.0 {
-            let frame = (p.anim / 6) % 4 + 1;
-            format!("KEENWALK{dir}{frame}")
-        } else {
-            format!("KEENWALK{dir}1")
-        }
-    }
-
-    pub fn sprite_pos(&self) -> (f32, f32) {
-        (self.player.x - self.player.off_x, self.player.y - self.player.off_y)
-    }
-}
-
-/// Step every enemy: gravity, walk in the facing direction, turn at walls and
-/// at ledges so they stay on their platform.
-const GARG_AGGRO_X: f32 = 6.0 * T; // how close Keen must be for a Garg to charge
-const SIGHT_X: f32 = 8.0 * T; // how far a Vorticon spots Keen on its row
-
-fn step_actors(actors: &mut [Actor], level: &Level, info: &[TileInfo], player: (f32, f32)) {
-    for a in actors.iter_mut() {
-        a.vy = (a.vy + GRAVITY).min(MAX_FALL);
-
-        // A corpse only falls to the ground and plays out its death frames.
-        if a.dead {
-            let dy = a.vy;
-            a.on_ground = move_y(a.x, &mut a.y, &mut a.vy, a.w, a.h, dy, level, info);
-            a.vx = 0.0;
-            a.anim = a.anim.wrapping_add(1);
-            continue;
-        }
-
-        let level_with_keen = (a.y - player.1).abs() < T;
-        let sees_keen = level_with_keen && (a.x - player.0).abs() < SIGHT_X;
-        // Gargs charge when Keen is near; a Vorticon that spots Keen on its row
-        // turns to chase him. Either way the walk-and-turn below still keeps the
-        // actor off ledges and out of walls. Yorps and robots just patrol.
-        let aggro = (a.charges && level_with_keen && (a.x - player.0).abs() < GARG_AGGRO_X)
-            || (a.sight_speed > 0.0 && sees_keen);
-        if aggro {
-            a.facing = if player.0 < a.x { Facing::Left } else { Facing::Right };
-        }
-
-        let dir = match a.facing {
-            Facing::Right => 1.0,
-            Facing::Left => -1.0,
-        };
-
-        // Turn around before stepping off a ledge (only when grounded).
-        if a.on_ground {
-            let ahead_x = if dir > 0.0 { a.x + a.w } else { a.x - 1.0 };
-            let foot_cell_x = (ahead_x / T).floor() as i32;
-            let below_cell_y = ((a.y + a.h) / T).floor() as i32;
-            if !edge_solid(level, info, foot_cell_x, below_cell_y, Edge::Top) {
-                a.facing = flip(a.facing);
+            if alive {
+                keep.push(e);
             }
         }
-
-        let dir = match a.facing {
-            Facing::Right => 1.0,
-            Facing::Left => -1.0,
-        };
-        // A Vorticon runs faster once it has Keen in sight.
-        let speed = if a.sight_speed > 0.0 && sees_keen { a.sight_speed } else { a.speed };
-        a.vx = dir * speed;
-        let before = a.x;
-        let dx = a.vx;
-        move_x(&mut a.x, a.y, &mut a.vx, a.w, a.h, dx, level, info);
-        if (a.x - before).abs() < speed - EPS {
-            a.facing = flip(a.facing); // hit a wall
+        keep.append(&mut self.effects);
+        self.effects = keep;
+        for c in spawns {
+            self.spawn(c);
         }
-
-        // Jumpers hop on a timer while grounded: Yorps make little hops, a
-        // Vorticon springs high. Shooters (Tanks) keep their timer for firing,
-        // handled in World::step.
-        if a.jump_vel < 0.0 && a.on_ground {
-            a.timer = a.timer.saturating_sub(1);
-            if a.timer == 0 {
-                a.vy = a.jump_vel;
-                a.timer = 90;
-            }
-        }
-
-        let dy = a.vy;
-        a.on_ground = move_y(a.x, &mut a.y, &mut a.vy, a.w, a.h, dy, level, info);
-        a.anim = a.anim.wrapping_add(1);
     }
-}
 
-/// Advance shots: travel horizontally, expire with age, vanish on a solid tile,
-/// and kill the first enemy they overlap.
-fn step_shots(shots: &mut Vec<Shot>, actors: &mut [Actor], level: &Level, info: &[TileInfo], events: &mut StepEvents) {
-    let mut kept = Vec::with_capacity(shots.len());
-    for mut shot in shots.drain(..) {
-        shot.x += shot.vx;
-        if shot.life == 0 {
-            continue;
-        }
-        shot.life -= 1;
+    // --- the world map (FUN_a838) -----------------------------------------------
 
-        let cx = ((shot.x + shot.w / 2.0) / T).floor() as i32;
-        let cy = ((shot.y + shot.h / 2.0) / T).floor() as i32;
-        let into = if shot.vx > 0.0 { Edge::Left } else { Edge::Right };
-        if edge_solid(level, info, cx, cy, into) {
-            events.hit_wall = true;
-            continue;
-        }
-
-        let mut hit = false;
-        for a in actors.iter_mut() {
-            if !a.dead && overlap(shot.x, shot.y, shot.w, shot.h, a.x, a.y, a.w, a.h) {
-                hit = true;
-                // Robots are indestructible — the bolt stops but they live on.
-                // Everything else loses a hit point and dies at zero (a Yorp or
-                // Garg in one shot, a Vorticon in four), leaving a corpse.
-                if !a.immortal {
-                    a.hp = a.hp.saturating_sub(1);
-                    if a.hp == 0 {
-                        a.dead = true;
-                        a.anim = 0; // restart for the death animation
+    fn map_frame(&mut self, f: &mut Frame) {
+        self.update_box(0);
+        let mut o = self.objs[0].clone();
+        if f.now.b1 || f.now.b2 {
+            let [l, t, r, b] = o.bbox;
+            for x in l >> 12..=r >> 12 {
+                for y in t >> 12..=b >> 12 {
+                    let v = object_at(f.level, x, y);
+                    if v != 0 && v != OBJECT_KEEN_START {
+                        f.ev.map_code = Some(v);
                     }
                 }
-                break;
             }
         }
-        if hit {
-            events.hit_enemy = true;
-            continue;
+        const STEP: i32 = 0x400;
+        let (dx, dy, base) = match f.now.dir {
+            0 => (0, -STEP, spr::MAP_UP),
+            1 => (STEP, -STEP, spr::MAP_UP),
+            2 => (STEP, 0, spr::MAP_RIGHT),
+            3 => (STEP, STEP, spr::MAP_DOWN),
+            4 => (0, STEP, spr::MAP_DOWN),
+            5 => (-STEP, STEP, spr::MAP_DOWN),
+            6 => (-STEP, 0, spr::MAP_LEFT),
+            7 => (-STEP, -STEP, spr::MAP_UP),
+            _ => (0, 0, o.base as u16),
+        };
+        let moving = f.now.dir != 8;
+        o.base = base as i32;
+        o.sprite = base + if moving { ((self.tic >> 4) & 3) as u16 } else { 0 };
+        o.dx = dx;
+        o.dy = dy;
+        let blocked = if self.god { false } else { clip(&mut o, f.level, f.info, true) != 0 };
+        o.x += o.dx;
+        o.y += o.dy;
+        if moving && (self.tic >> 3) & 3 == 0 {
+            f.ev.sounds.push(if blocked { "WLDBLOCKSND" } else { "WLDWALKSND" });
         }
-        kept.push(shot);
-    }
-    *shots = kept;
-}
-
-/// Advance Tank bolts: travel horizontally, expire with age, vanish on a solid
-/// tile, and kill Keen on contact.
-fn step_enemy_shots(shots: &mut Vec<Shot>, player: &Player, level: &Level, info: &[TileInfo], events: &mut StepEvents) {
-    let mut kept = Vec::with_capacity(shots.len());
-    for mut shot in shots.drain(..) {
-        shot.x += shot.vx;
-        if shot.life == 0 {
-            continue;
+        let (mx, my) = (o.x - self.scroll_x, o.y - self.scroll_y);
+        if o.dx > 0 && mx >= 0xb001 {
+            self.scroll_x = (self.scroll_x + o.dx).min((self.width - 22) << 12);
         }
-        shot.life -= 1;
-
-        let cx = ((shot.x + shot.w / 2.0) / T).floor() as i32;
-        let cy = ((shot.y + shot.h / 2.0) / T).floor() as i32;
-        let into = if shot.vx > 0.0 { Edge::Left } else { Edge::Right };
-        if edge_solid(level, info, cx, cy, into) {
-            continue;
+        if o.dx < 0 && mx < 0x9000 {
+            self.scroll_x = (self.scroll_x + o.dx).max(0x2000);
         }
-        if overlap(shot.x, shot.y, shot.w, shot.h, player.x, player.y, player.w, player.h) {
-            events.died = true;
-            continue;
+        if o.dy > 0 && my > 0x7000 {
+            self.scroll_y = (self.scroll_y + o.dy).min(((self.height - 15) << 12) + 0x800);
         }
-        kept.push(shot);
-    }
-    *shots = kept;
-}
-
-fn flip(f: Facing) -> Facing {
-    match f {
-        Facing::Left => Facing::Right,
-        Facing::Right => Facing::Left,
-    }
-}
-
-fn overlap(ax: f32, ay: f32, aw: f32, ah: f32, bx: f32, by: f32, bw: f32, bh: f32) -> bool {
-    ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
-}
-
-/// Is the given tile edge solid? Out-of-map is a wall on the sides and a floor
-/// below; above the map is open sky.
-/// The keycard-door behaviour (2..=5) of the tile at (`cx`, `cy`), if any.
-fn door_behaviour(level: &Level, info: &[TileInfo], cx: i32, cy: i32) -> Option<i16> {
-    if cx < 0 || cy < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
-        return None;
-    }
-    let beh = info.get(level.tiles[(cy as usize) * level.width + cx as usize] as usize)?.behaviour;
-    (2..=5).contains(&beh).then_some(beh)
-}
-
-fn edge_solid(level: &Level, info: &[TileInfo], cx: i32, cy: i32, edge: Edge) -> bool {
-    if cy < 0 {
-        return false;
-    }
-    if cx < 0 || cx >= level.width as i32 || cy >= level.height as i32 {
-        return true;
-    }
-    let Some(ti) = info.get(level.tiles[(cy as usize) * level.width + cx as usize] as usize) else {
-        return false;
-    };
-    // Keycard doors (behaviours 2..=5) block from every side until opened (their
-    // raw collision flags are only top/bottom, so the engine special-cases them).
-    if (2..=5).contains(&ti.behaviour) {
-        return true;
-    }
-    match edge {
-        Edge::Top => ti.top > 0,
-        Edge::Right => ti.right > 0,
-        Edge::Bottom => ti.bottom > 0,
-        Edge::Left => ti.left > 0,
-    }
-}
-
-/// Move a box horizontally, stopping its leading edge at the first solid plane.
-#[allow(clippy::too_many_arguments)]
-fn move_x(x: &mut f32, y: f32, vx: &mut f32, w: f32, h: f32, dx: f32, level: &Level, info: &[TileInfo]) {
-    if dx == 0.0 {
-        return;
-    }
-    let y0 = (y / T).floor() as i32;
-    let y1 = ((y + h - 1.0) / T).floor() as i32;
-    if dx > 0.0 {
-        let (r0, r1) = (*x + w, *x + w + dx);
-        for c in (r0 / T).floor() as i32..=(r1 / T).floor() as i32 {
-            let plane = c as f32 * T;
-            if plane >= r0 - EPS
-                && plane <= r1 + EPS
-                && (y0..=y1).any(|cy| edge_solid(level, info, c, cy, Edge::Left))
-            {
-                *x = plane - w;
-                *vx = 0.0;
-                return;
-            }
+        if o.dy < 0 && my < 0x3000 {
+            self.scroll_y = (self.scroll_y + o.dy).max(0x2000);
         }
-    } else {
-        let (l0, l1) = (*x, *x + dx);
-        for c in (l1 / T).floor() as i32..=(l0 / T).floor() as i32 {
-            let plane = (c + 1) as f32 * T;
-            if plane <= l0 + EPS
-                && plane >= l1 - EPS
-                && (y0..=y1).any(|cy| edge_solid(level, info, c, cy, Edge::Right))
-            {
-                *x = plane;
-                *vx = 0.0;
-                return;
-            }
-        }
-    }
-    *x += dx;
-}
-
-/// Move a box vertically, stopping at the first solid plane. Returns true if it
-/// is resting on a floor afterwards.
-#[allow(clippy::too_many_arguments)]
-fn move_y(x: f32, y: &mut f32, vy: &mut f32, w: f32, h: f32, dy: f32, level: &Level, info: &[TileInfo]) -> bool {
-    if dy == 0.0 {
-        return false;
-    }
-    let x0 = (x / T).floor() as i32;
-    let x1 = ((x + w - 1.0) / T).floor() as i32;
-    if dy > 0.0 {
-        let (b0, b1) = (*y + h, *y + h + dy);
-        for r in (b0 / T).floor() as i32..=(b1 / T).floor() as i32 {
-            let plane = r as f32 * T;
-            if plane >= b0 - EPS
-                && plane <= b1 + EPS
-                && (x0..=x1).any(|cx| edge_solid(level, info, cx, r, Edge::Top))
-            {
-                *y = plane - h;
-                *vy = 0.0;
-                return true;
-            }
-        }
-        *y += dy;
-        false
-    } else {
-        let (h0, h1) = (*y, *y + dy);
-        for r in (h1 / T).floor() as i32..=(h0 / T).floor() as i32 {
-            let plane = (r + 1) as f32 * T;
-            if plane <= h0 + EPS
-                && plane >= h1 - EPS
-                && (x0..=x1).any(|cx| edge_solid(level, info, cx, r, Edge::Bottom))
-            {
-                *y = plane;
-                *vy = 0.0;
-                return false;
-            }
-        }
-        *y += dy;
-        false
+        self.set_box(&mut o);
+        self.objs[0] = o;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::{Level, Sprite};
+    use crate::formats::{EgaHeader, Sprite};
 
-    fn sprite(name: &str, w: usize, h: usize, hitbox: [f32; 4]) -> Sprite {
-        Sprite { name: name.into(), width: w, height: h, pixels: vec![0; w * h], mask: vec![true; w * h], hitbox }
-    }
-
-    fn graphics() -> Graphics {
-        use crate::formats::{EgaHeader, Graphics};
-        let header = EgaHeader {
-            latch_plane: 0, sprite_plane: 0, font_count: 0, font_offset: 0, tile_count: 2,
-            tile_offset: 0, bitmap_count: 0, bitmap_offset: 0, sprite_count: 0, sprite_offset: 0,
-            compression: 0, bitmaps: vec![], sprites: vec![],
+    /// A sprite table with the original's hitboxes (in pixels) for the
+    /// sprites the simulation uses.
+    pub(crate) fn graphics() -> Graphics {
+        let hitbox = |n: usize| -> [f32; 4] {
+            match n {
+                0x00..=0x15 | 0x1c..=0x1f => [4.0, 1.0, 11.0, 23.0],
+                0x16 | 0x17 => [4.0, 4.0, 11.0, 15.0],
+                0x18..=0x1b => [4.0, 0.0, 11.0, 23.0],
+                0x20..=0x2f => [3.0, 3.0, 12.0, 12.0],
+                0x30..=0x3b => [4.0, 4.0, 11.0, 23.0],
+                0x3c..=0x45 => [4.0, 4.0, 19.0, 31.0],
+                0x46..=0x57 => [2.0, 1.0, 20.0, 31.0],
+                0x58..=0x61 => [3.0, 3.0, 12.0, 15.0],
+                0x62..=0x6b => [0.0, 0.0, 15.0, 23.0],
+                0x6c..=0x6f => [0.0, 0.0, 15.0, 7.0],
+                0x70 | 0x71 => [4.0, 4.0, 13.0, 13.0],
+                _ => [0.0, 0.0, 15.0, 15.0],
+            }
         };
-        Graphics {
-            header,
-            tiles: vec![vec![0; 256], vec![0; 256]],
-            sprites: vec![
-                sprite("KEENWALKR1", 16, 24, [4.0, 1.0, 11.0, 23.0]),
-                sprite("YORPSTAND1", 16, 24, [4.0, 4.0, 11.0, 23.0]),
-            ],
-            fonts: Vec::new(),
-        }
+        let sprites = (0..0x77)
+            .map(|n| Sprite { name: format!("S{n}"), width: 16, height: 32, pixels: vec![0; 16 * 32], mask: vec![true; 16 * 32], hitbox: hitbox(n) })
+            .collect();
+        let header = EgaHeader {
+            latch_plane: 0,
+            sprite_plane: 0,
+            font_count: 0,
+            font_offset: 0,
+            tile_count: 2,
+            tile_offset: 0,
+            bitmap_count: 0,
+            bitmap_offset: 0,
+            sprite_count: 0,
+            sprite_offset: 0,
+            compression: 0,
+            bitmaps: vec![],
+            sprites: vec![],
+        };
+        Graphics { header, tiles: vec![vec![0; 256], vec![0; 256]], sprites, fonts: Vec::new() }
     }
 
-    // A floor along the bottom row; Keen start at (4,2), optional extras.
+    /// A 40x20 level with solid borders and a floor from row 12; Keen starts
+    /// at (6, 10), so his feet rest on the floor. `extra` edits tiles/objects.
     fn make_level(extra: impl Fn(&mut Vec<u16>, &mut Vec<u16>, usize)) -> Level {
-        let width = 12;
-        let height = 7;
+        let (width, height) = (40, 20);
         let mut tiles = vec![0u16; width * height];
         for x in 0..width {
-            tiles[(height - 1) * width + x] = 1;
+            for y in 12..height {
+                tiles[y * width + x] = 1;
+            }
+            tiles[x] = 1;
+            tiles[width + x] = 1;
+        }
+        for y in 0..height {
+            for x in [0, 1, width - 2, width - 1] {
+                tiles[y * width + x] = 1;
+            }
         }
         let mut objects = vec![0u16; width * height];
-        objects[2 * width + 4] = OBJECT_KEEN_START;
+        objects[10 * width + 6] = OBJECT_KEEN_START;
         extra(&mut tiles, &mut objects, width);
         Level { width, height, tiles, objects, header: vec![0; 32], tile_padding: vec![], object_padding: vec![], trailing: vec![] }
     }
 
-    fn info() -> Vec<TileInfo> {
-        vec![
-            TileInfo::default(),
-            TileInfo { frames: 1, behaviour: 0, top: 1, right: 1, bottom: 1, left: 1 },
-        ]
+    /// Tile 0 is empty, tile 1 solid on all sides; extra tiles from `more`.
+    fn info(more: &[TileInfo]) -> Vec<TileInfo> {
+        let mut v = vec![TileInfo::default(), TileInfo { frames: 1, behaviour: 0, top: 1, right: 1, bottom: 1, left: 1 }];
+        v.extend_from_slice(more);
+        v
+    }
+
+    struct Sim {
+        world: World,
+        level: Level,
+        info: Vec<TileInfo>,
+        inv: Inventory,
+        rng: Rng,
+    }
+
+    impl Sim {
+        fn new(level: Level, info: Vec<TileInfo>) -> Sim {
+            let world = World::new_level(&level, &graphics(), 1, (0, 0), 0);
+            Sim { world, level, info, inv: Inventory::default(), rng: Rng::with_table([200; 256]) }
+        }
+        fn step(&mut self, bits: u32) -> Events {
+            self.world.step(bits, &mut self.level, &self.info, &mut self.inv, &mut self.rng)
+        }
+        fn run(&mut self, bits: u32, frames: usize) {
+            for _ in 0..frames {
+                self.step(bits);
+            }
+        }
+        fn keen(&self) -> &Obj {
+            self.world.keen()
+        }
     }
 
     #[test]
-    fn spawns_and_lands() {
-        let level = make_level(|_, _, _| {});
-        let mut world = World::new(&level, &graphics());
-        for _ in 0..120 {
-            world.step(0, &level, &info(), [false; 4]);
-        }
-        assert!(world.player.on_ground);
-        assert!((world.player.y + world.player.h - (6.0 * 16.0)).abs() < 0.01);
+    fn integrator_adds_intermediate_velocities() {
+        // One gravity loop from rest over 6 tics: v = 3, 6, ... 18; dy gets the
+        // first five, then integrate adds 18 * 6.
+        let mut o = Obj::new(kind::YORP, 0, 0, 0, Think::None, Contact::None);
+        gravity(&mut o, 6);
+        assert_eq!(o.vy, 18);
+        assert_eq!(o.dy, 3 + 6 + 9 + 12 + 15);
     }
 
     #[test]
-    fn jump_leaves_ground_then_returns() {
-        let level = make_level(|_, _, _| {});
-        let i = info();
-        let mut world = World::new(&level, &graphics());
-        for _ in 0..60 {
-            world.step(0, &level, &i, [false; 4]);
-        }
-        world.step(input::JUMP, &level, &i, [false; 4]);
-        assert!(!world.player.on_ground);
-        for _ in 0..120 {
-            world.step(0, &level, &i, [false; 4]);
-        }
-        assert!(world.player.on_ground);
+    fn keen_stands_on_the_floor() {
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.run(0, 10);
+        assert_eq!(s.keen().bbox()[3], 12 * TILE_U - 1);
+        assert_eq!(s.keen().think, Think::KeenWalk);
     }
 
     #[test]
-    fn keycard_door_blocks_then_opens_with_key() {
-        // tile 2 is a door (behaviour 2): only top/bottom collision in its info,
-        // but edge_solid must still treat it as a full barrier until opened.
-        let i = vec![
-            TileInfo::default(),
-            TileInfo { frames: 1, behaviour: 0, top: 1, right: 1, bottom: 1, left: 1 },
-            TileInfo { frames: 1, behaviour: 2, top: 1, right: 0, bottom: 1, left: 0 },
+    fn walking_reaches_the_original_top_speed() {
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.run(0, 4);
+        s.run(input::RIGHT, 12);
+        assert_eq!(s.keen().vx, 120, "max walking speed is 0x78");
+        let x0 = s.keen().x;
+        s.step(input::RIGHT);
+        assert_eq!(s.keen().x - x0, 11 * 120, "about 5.16 px per frame at top speed");
+    }
+
+    #[test]
+    fn walking_matches_the_original_frame_by_frame() {
+        // Keen's x per frame measured in DOSBox (KEEN1.EXE, level 1, DS:53ca),
+        // in units: accelerating from rest with Right held, then sliding to a
+        // stop after release.
+        let accel = [102, 234, 366, 498, 630, 762, 894, 1026, 1158, 1290, 1320, 1320];
+        let decel = [1167, 969, 771, 573, 375, 177, 15, 0];
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.run(0, 4);
+        let mut got = Vec::new();
+        for bits in std::iter::repeat_n(input::RIGHT, accel.len()).chain(std::iter::repeat_n(0, decel.len())) {
+            let x0 = s.keen().x;
+            s.step(bits);
+            got.push(s.keen().x - x0);
+        }
+        assert_eq!(got, [&accel[..], &decel[..]].concat());
+    }
+
+    #[test]
+    fn a_full_jump_matches_the_original_frame_by_frame() {
+        // Keen's y per frame measured in DOSBox (KEEN1.EXE, level 1, DS:53ce),
+        // in units, for a free jump with Ctrl held through the wind-up, up to
+        // the landing frame.
+        let measured = [
+            -2223, -2025, -1827, -1629, -1431, -1233, -1035, -837, -639, -441, -243, -45, 153, 351, 549, 747, 945, 1143,
+            1341, 1539, 1737, 1935, 2133, 1035,
         ];
-        let level = make_level(|tiles, _, width| {
-            tiles[5 * width + 6] = 2; // a door tile on Keen's row, to his right
-        });
-        let mut world = World::new(&level, &graphics());
-        // Walk right into the door without the key: blocked before column 6.
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.run(0, 4);
+        let mut got = Vec::new();
+        for t in 0..40 {
+            let y0 = s.keen().y;
+            s.step(if t < 10 { input::JUMP } else { 0 });
+            if s.keen().y != y0 {
+                got.push(s.keen().y - y0);
+            }
+        }
+        assert_eq!(got, measured);
+    }
+
+    #[test]
+    fn full_jump_has_a_six_frame_windup_and_peaks_near_53_pixels() {
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.run(0, 4);
+        let y0 = s.keen().y;
+        let mut top = y0;
+        let mut windup = 0;
         for _ in 0..60 {
-            world.step(input::RIGHT, &level, &i, [false; 4]);
-        }
-        assert!(world.player.x < 6.0 * 16.0, "the closed door blocks Keen");
-        // With Key 1 (behaviour 18 -> index 0) the door opens.
-        let mut opened = false;
-        for _ in 0..5 {
-            if world.step(input::RIGHT, &level, &i, [true, false, false, false]).opened_count > 0 {
-                opened = true;
+            s.step(input::JUMP);
+            if s.keen().think == Think::KeenWindup {
+                windup += 1;
             }
-        }
-        assert!(opened, "the matching key opens the door");
-    }
-
-    #[test]
-    fn yorp_contact_is_harmless() {
-        let i = info();
-        let level = make_level(|_, o, w| {
-            o[5 * w + 4] = 1; // a Yorp in Keen's own column
-        });
-        let mut world = World::new(&level, &graphics());
-        let (mut overlapped, mut died) = (false, false);
-        for _ in 0..90 {
-            if world.step(0, &level, &i, [false; 4]).died {
-                died = true;
-            }
-            let (a, p) = (&world.actors()[0], &world.player);
-            if a.x < p.x + p.w && a.x + a.w > p.x && a.y < p.y + p.h && a.y + a.h > p.y {
-                overlapped = true;
-            }
-        }
-        assert!(overlapped, "the Yorp and Keen share space at some point");
-        assert!(!died, "touching a Yorp never kills Keen");
-    }
-
-    #[test]
-    fn vorticon_needs_four_shots_and_robots_are_immortal() {
-        let i = info();
-        let level = make_level(|_, o, w| {
-            o[5 * w + 6] = 3; // Vorticon
-            o[5 * w + 8] = 4; // Butler Robot
-        });
-        let mut world = World::new(&level, &graphics());
-        assert_eq!(world.actors()[0].kind, 3);
-        assert_eq!(world.actors()[1].kind, 4);
-        // Drive shots straight at each actor so the result doesn't hinge on
-        // Keen's aim or the Vorticon's chase.
-        for n in 1..=4u8 {
-            let bolt = |a: &Actor| Shot { x: a.x, y: a.y, vx: SHOT_SPEED, w: a.w, h: a.h, life: 3 };
-            let mut shots = vec![bolt(&world.actors()[0]), bolt(&world.actors()[1])];
-            let mut ev = StepEvents::default();
-            step_shots(&mut shots, &mut world.actors, &level, &i, &mut ev);
-            if n < 4 {
-                assert!(!world.actors()[0].dead, "Vorticon still up after {n} shot(s)");
-            } else {
-                assert!(world.actors()[0].dead, "the fourth shot kills the Vorticon");
-            }
-            assert!(!world.actors()[1].dead, "the Butler Robot is indestructible");
-        }
-    }
-
-    #[test]
-    fn tank_robot_fires_a_deadly_bolt() {
-        let i = info();
-        let level = make_level(|_, o, w| {
-            o[5 * w + 8] = 5; // a Tank Robot to Keen's right, on his row
-        });
-        let mut world = World::new(&level, &graphics());
-        let mut died = false;
-        for _ in 0..200 {
-            if world.step(0, &level, &i, [false; 4]).died {
-                died = true;
+            top = top.min(s.keen().y);
+            if s.keen().think == Think::KeenWalk && top < y0 {
                 break;
             }
         }
-        assert!(died, "the Tank's bolt reaches and kills a standing Keen");
-        assert!(!world.enemy_shots().is_empty() || died, "the Tank fired");
+        assert_eq!(windup, 6, "a six-frame wind-up before take-off");
+        let peak = (y0 - top) as f32 / 256.0;
+        assert!((peak - 53.2).abs() < 0.1, "peak {peak} px");
     }
 
     #[test]
-    fn stops_at_wall() {
-        // Wall column at x=6.
-        let level = make_level(|tiles, _, width| {
-            for y in 0..7 {
-                tiles[y * width + 6] = 1;
+    fn pogo_held_jump_bounces_higher() {
+        let peak = |hold: bool| {
+            let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+            s.inv.pogo = true;
+            s.run(0, 4);
+            s.step(input::POGO);
+            assert_eq!(s.keen().think, Think::KeenPogoGround);
+            let y0 = s.keen().y;
+            let mut top = y0;
+            for _ in 0..80 {
+                s.step(if hold { input::JUMP } else { 0 });
+                top = top.min(s.keen().y);
             }
-        });
-        let i = info();
-        let mut world = World::new(&level, &graphics());
-        for _ in 0..30 {
-            world.step(0, &level, &i, [false; 4]);
-        }
-        for _ in 0..80 {
-            world.step(input::RIGHT, &level, &i, [false; 4]);
-        }
-        assert!(world.player.x + world.player.w <= 96.0 + 0.01);
-    }
-
-    #[test]
-    fn collects_point_item() {
-        // Put a 500-point tile (behaviour 6, non-solid) at Keen's feet cell.
-        let level = make_level(|tiles, _, width| {
-            tiles[2 * width + 4] = 1 + 0; // leave; we tag a new tile id 2 below
-            tiles[3 * width + 4] = 2; // tile id 2 under spawn
-        });
-        let mut i = info();
-        i.push(TileInfo { frames: 1, behaviour: 6, top: 0, right: 0, bottom: 0, left: 0 });
-        let mut world = World::new(&level, &graphics());
-        let mut got = false;
-        for _ in 0..30 {
-            let e = world.step(0, &level, &i, [false; 4]);
-            if e.picked_count > 0 && e.picked_up[0].map(|(_, b)| b) == Some(6) {
-                got = true;
-            }
-        }
-        assert!(got, "should collect the point tile it overlaps");
-    }
-
-    #[test]
-    fn deadly_tile_kills_and_respawns() {
-        let level = make_level(|tiles, _, width| {
-            tiles[5 * width + 7] = 2; // a deadly tile on Keen's walking path
-        });
-        let mut i = info();
-        i.push(TileInfo { frames: 1, behaviour: 1, top: 0, right: 0, bottom: 0, left: 0 });
-        let mut world = World::new(&level, &graphics());
-        let spawn = (world.player.x, world.player.y);
-        let (mut started, mut died) = (false, false);
-        for _ in 0..200 {
-            let e = world.step(input::RIGHT, &level, &i, [false; 4]);
-            if e.death_started {
-                started = true;
-            }
-            if e.died {
-                died = true;
-                break; // respawn has just happened
-            }
-        }
-        assert!(started, "touching the deadly tile starts the death leap");
-        assert!(died, "the life is lost once the leap finishes");
-        assert_eq!((world.player.x, world.player.y), spawn, "Keen respawns at the start");
-    }
-
-    #[test]
-    fn death_leap_defers_the_life_loss_and_carries_keen_off_screen() {
-        let level = make_level(|tiles, _, width| {
-            tiles[5 * width + 7] = 2; // deadly tile to walk into
-        });
-        let mut i = info();
-        i.push(TileInfo { frames: 1, behaviour: 1, top: 0, right: 0, bottom: 0, left: 0 });
-        let mut world = World::new(&level, &graphics());
-        // Walk into the hazard; the frame it bites, the leap starts but no life
-        // is lost yet, and Keen is launched upward.
-        let mut start_tick = None;
-        for t in 0..60 {
-            let e = world.step(input::RIGHT, &level, &i, [false; 4]);
-            if e.death_started {
-                assert!(!e.died, "the life is not lost on the first frame");
-                assert!(world.is_dying());
-                assert!(world.player.vy < 0.0, "the death leap kicks Keen upward");
-                start_tick = Some(t);
-                break;
-            }
-        }
-        let start_tick = start_tick.expect("Keen reaches the hazard and dies");
-        // The leap falls well below where it began before the life is counted.
-        let mut died_tick = None;
-        for t in (start_tick + 1)..(start_tick + 200) {
-            if world.step(input::RIGHT, &level, &i, [false; 4]).died {
-                died_tick = Some(t);
-                break;
-            }
-        }
-        assert!(died_tick.unwrap() > start_tick + 5, "the leap plays out over several frames");
-    }
-
-    #[test]
-    fn garg_charges_toward_keen() {
-        // A Garg (code 2) to Keen's left should turn to face right (toward Keen),
-        // overriding its default leftward wandering.
-        let level = make_level(|_, objects, width| {
-            objects[5 * width + 1] = 2;
-        });
-        let i = info();
-        let mut world = World::new(&level, &graphics());
-        assert_eq!(world.actors()[0].facing, Facing::Left, "Gargs start facing left");
-        for _ in 0..20 {
-            world.step(0, &level, &i, [false; 4]); // settle; Keen is to the Garg's right
-        }
-        assert_eq!(world.actors()[0].facing, Facing::Right, "the Garg charges toward Keen");
-    }
-
-    #[test]
-    fn pogo_bounces_higher_than_a_jump() {
-        let level = make_level(|_, _, _| {});
-        let i = info();
-
-        // With the pogo: Down+Jump enables it, then it bounces on its own.
-        let mut world = World::new(&level, &graphics());
-        world.grant_pogo();
-        for _ in 0..40 {
-            world.step(0, &level, &i, [false; 4]);
-        }
-        let ground = world.player.y;
-        world.step(input::DOWN | input::JUMP, &level, &i, [false; 4]);
-        assert!(world.pogo_active(), "Down+Jump turns the pogo on");
-        let mut apex = world.player.y;
-        for _ in 0..60 {
-            world.step(0, &level, &i, [false; 4]);
-            apex = apex.min(world.player.y);
-        }
-        let pogo_height = ground - apex;
-
-        // A plain jump from the same spot, for comparison.
-        let mut plain = World::new(&level, &graphics());
-        for _ in 0..40 {
-            plain.step(0, &level, &i, [false; 4]);
-        }
-        let g2 = plain.player.y;
-        let mut apex2 = plain.player.y;
-        plain.step(input::JUMP, &level, &i, [false; 4]);
-        for _ in 0..60 {
-            plain.step(0, &level, &i, [false; 4]);
-            apex2 = apex2.min(plain.player.y);
-        }
-        let jump_height = g2 - apex2;
-
-        assert!(pogo_height > jump_height, "pogo {pogo_height} should exceed jump {jump_height}");
-    }
-
-    #[test]
-    fn map_skips_enemies_and_enters_a_level() {
-        let level = make_level(|_, objects, width| {
-            objects[2 * width + 5] = 3; // a level-3 entrance just right of Keen
-            objects[5 * width + 6] = 1; // an enemy code — ignored on the map
-        });
-        let i = info();
-        let mut world = World::new_map(&level, &graphics());
-        assert!(world.actors().is_empty(), "the map spawns no enemies");
-        // Walk right onto the entrance (no gravity on the map). Up does not
-        // enter; a button does.
-        for _ in 0..6 {
-            world.step(input::RIGHT, &level, &i, [false; 4]);
-        }
-        assert_eq!(world.step(input::UP, &level, &i, [false; 4]).enter_level, None);
-        let e = world.step(input::JUMP, &level, &i, [false; 4]);
-        assert_eq!(e.enter_level, Some(3));
-    }
-
-    #[test]
-    fn shot_kills_enemy() {
-        let level = make_level(|_, objects, width| {
-            objects[5 * width + 6] = 1; // a Yorp just right of Keen
-        });
-        let i = info();
-        let mut world = World::new(&level, &graphics());
-        assert_eq!(world.actors().len(), 1);
-        for _ in 0..20 {
-            world.step(0, &level, &i, [false; 4]); // settle onto the floor
-        }
-        // Fire once (rising edge), facing right; the shot may already connect.
-        let mut killed = world.step(input::FIRE, &level, &i, [false; 4]).hit_enemy;
-        for _ in 0..20 {
-            if world.step(0, &level, &i, [false; 4]).hit_enemy {
-                killed = true;
-            }
-        }
-        assert!(killed, "the shot should hit the enemy");
-        assert_eq!(world.actors().len(), 1, "the corpse stays on the ground");
-        assert!(world.actors()[0].dead, "the Yorp is now a corpse");
-    }
-
-    #[test]
-    fn enemy_spawns_and_walks_on_platform() {
-        let level = make_level(|_, objects, width| {
-            objects[5 * width + 7] = 1; // a Yorp on the floor row above
-        });
-        let i = info();
-        let mut world = World::new(&level, &graphics());
-        assert_eq!(world.actors().len(), 1);
-        let start = world.actors()[0].x;
-        for _ in 0..60 {
-            world.step(0, &level, &i, [false; 4]);
-        }
-        // It moved and stayed on the floor (did not fall through).
-        let a = &world.actors()[0];
-        assert!(a.on_ground);
-        assert!((a.x - start).abs() > 1.0);
-        assert!(a.y + a.h <= 6.0 * 16.0 + 0.01);
-    }
-}
-
-
-#[cfg(test)]
-mod map_reach {
-    use super::*;
-    use crate::formats::{find_tile_info, read_level, unpack_pklite};
-    fn gf(n: &str) -> Option<Vec<u8>> {
-        std::fs::read(format!("{}/../game/{n}", env!("CARGO_MANIFEST_DIR"))).ok()
-    }
-
-    /// The overworld must be traversable: a walkable path of non-solid tiles has
-    /// to connect Keen's start to the first level's entrance.
-    #[test]
-    fn level_one_is_reachable_on_the_map() {
-        let Some(exe) = gf("KEEN1.EXE") else { return };
-        let info = find_tile_info(&unpack_pklite(&exe).unwrap().image, 611).unwrap();
-        let m = read_level(&gf("LEVEL80.CK1").unwrap()).unwrap();
-        let (w, h) = (m.width, m.height);
-        let solid = |c: usize| {
-            let t = &info[m.tiles[c] as usize];
-            t.top != 0 || t.right != 0 || t.bottom != 0 || t.left != 0
+            (y0 - top) as f32 / 256.0
         };
-        let start = m.objects.iter().position(|&o| o == OBJECT_KEEN_START).unwrap();
-        let mut seen = vec![false; w * h];
-        let mut q = std::collections::VecDeque::new();
-        seen[start] = true;
-        q.push_back(start);
-        let mut reached = std::collections::BTreeSet::new();
-        while let Some(c) = q.pop_front() {
-            let o = m.objects[c];
-            if (1..=16).contains(&o) {
-                reached.insert(o);
-            }
-            let (x, y) = (c % w, c / w);
-            for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
-                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                    continue;
-                }
-                let nc = ny as usize * w + nx as usize;
-                if !seen[nc] && !solid(nc) {
-                    seen[nc] = true;
-                    q.push_back(nc);
-                }
+        let (low, high) = (peak(false), peak(true));
+        assert!((low - 50.1).abs() < 0.5 && (high - 104.2).abs() < 0.5, "plain {low}, held {high}");
+    }
+
+    #[test]
+    fn walls_stop_keen() {
+        let mut s = Sim::new(
+            make_level(|t, _, w| {
+                t[11 * w + 10] = 1;
+                t[10 * w + 10] = 1;
+            }),
+            info(&[]),
+        );
+        s.run(input::RIGHT, 60);
+        assert_eq!(s.keen().bbox()[2], 10 * TILE_U - 1, "Keen's right edge stops at the wall");
+    }
+
+    #[test]
+    fn one_way_platforms_only_stop_falling() {
+        let top_only = TileInfo { frames: 1, behaviour: 0, top: 1, right: 0, bottom: 0, left: 0 };
+        let mut s = Sim::new(make_level(|t, _, w| t[9 * w + 6] = 2), info(&[top_only]));
+        s.run(0, 4);
+        assert_eq!(s.keen().bbox()[3], 12 * TILE_U - 1);
+        s.run(input::JUMP, 12);
+        s.run(0, 40);
+        assert_eq!(s.keen().bbox()[3], 9 * TILE_U - 1, "lands on the one-way platform");
+    }
+
+    #[test]
+    fn shooting_uses_ammo_and_kills_a_yorp() {
+        let mut s = Sim::new(make_level(|_, o, w| o[10 * w + 14] = 1), info(&[]));
+        s.inv.ammo = 1;
+        s.run(0, 2);
+        s.step(input::FIRE);
+        s.run(0, 30);
+        assert_eq!(s.inv.ammo, 0);
+        let dead = s.world.objects().iter().any(|o| matches!(o.think, Think::DeathSequence | Think::Corpse));
+        assert!(dead, "the Yorp died");
+        s.run(0, 4);
+        let mut click = false;
+        for bits in [input::FIRE, 0, 0] {
+            click |= s.step(bits).sounds.contains(&"GUNCLICK");
+        }
+        assert!(click, "no charges: the gun clicks");
+    }
+
+    #[test]
+    fn vorticon_takes_four_shots_and_105_on_level_16() {
+        for (level_no, shots) in [(1u8, 4), (16, 105)] {
+            let level = make_level(|_, o, w| o[10 * w + 20] = 3);
+            let mut world = World::new_level(&level, &graphics(), level_no, (0, 0), 0);
+            let mut ev = Events::default();
+            let mut inv = Inventory::default();
+            let mut rng = Rng::with_table([255; 256]);
+            let mut lv = level.clone();
+            let info = info(&[]);
+            let mut f = Frame { level: &mut lv, info: &info, inv: &mut inv, rng: &mut rng, ev: &mut ev, tics: 6, now: Buttons::default(), prev: Buttons::default() };
+            let v = world.objs.iter().position(|o| o.kind == kind::VORTICON).unwrap();
+            let shot = world.spawn(Obj::new(kind::KEEN_SHOT, 0, 0, spr::KEEN_SHOT, Think::ShotFly, Contact::KeenShot));
+            for n in 1..=shots {
+                world.contact(v, shot, &mut f);
+                assert_eq!(world.objs[v].think == Think::DeathSequence, n == shots, "after {n} shots");
             }
         }
-        assert!(reached.contains(&1), "level 1 must be reachable from the start: {reached:?}");
+    }
+
+    #[test]
+    fn locked_doors_block_and_keys_open_two_cells() {
+        let door = TileInfo { frames: 1, behaviour: 2, top: 1, right: 0, bottom: 1, left: 0 };
+        let level = make_level(|t, _, w| {
+            for y in 8..12 {
+                t[y * w + 10] = 2;
+            }
+        });
+        let mut s = Sim::new(level, info(&[door]));
+        s.run(input::RIGHT, 40);
+        assert!(s.keen().bbox()[2] < 11 * TILE_U, "the locked door holds Keen back");
+        s.inv.keys[0] = true;
+        let mut opened = false;
+        for _ in 0..10 {
+            opened |= s.step(input::RIGHT).sounds.contains(&"DOOROPENSND");
+        }
+        assert!(opened);
+        assert!(!s.inv.keys[0], "the key is used up");
+        let w = s.level.width;
+        let open = (8..12).filter(|&y| s.level.tiles[y * w + 10] == BLANK_TILE).count();
+        assert_eq!(open, 2, "exactly two cells open");
+    }
+
+    #[test]
+    fn pickups_score_and_fill_the_inventory() {
+        let item = |behaviour| TileInfo { frames: 1, behaviour, top: 0, right: 0, bottom: 0, left: 0 };
+        let level = make_level(|t, _, w| {
+            for (i, x) in (8..13).enumerate() {
+                t[11 * w + x] = 2 + i as u16;
+            }
+        });
+        let mut s = Sim::new(level, info(&[item(6), item(15), item(16), item(11), item(18)]));
+        let mut points = Vec::new();
+        for _ in 0..40 {
+            points.extend(s.step(input::RIGHT).points);
+        }
+        assert_eq!(points, vec![500, 10000]);
+        assert_eq!(s.inv.ammo, 5);
+        assert!(s.inv.pogo && s.inv.parts[0] && s.inv.keys[0]);
+        assert_eq!(s.level.tiles[11 * s.level.width + 8], BLANK_TILE);
+    }
+
+    #[test]
+    fn deadly_tiles_freeze_keen_then_fly_him_off_screen() {
+        let deadly = TileInfo { frames: 1, behaviour: 1, top: 0, right: 0, bottom: 0, left: 0 };
+        let mut s = Sim::new(make_level(|t, _, w| t[11 * w + 9] = 2), info(&[deadly]));
+        let mut result = None;
+        let mut frozen = 0;
+        for _ in 0..200 {
+            let e = s.step(input::RIGHT);
+            if s.keen().think == Think::KeenDying && s.keen().vy == 0 {
+                frozen += 1;
+            }
+            if e.result.is_some() {
+                result = e.result;
+                break;
+            }
+        }
+        assert_eq!(result, Some(LevelResult::Died));
+        assert!((33..=35).contains(&frozen), "200 tics frozen, got {frozen} frames");
+    }
+
+    #[test]
+    fn exit_door_walks_keen_out() {
+        let exit = TileInfo { frames: 1, behaviour: 17, top: 0, right: 0, bottom: 0, left: 0 };
+        let mut s = Sim::new(
+            make_level(|t, _, w| {
+                t[10 * w + 12] = 2;
+                t[11 * w + 12] = 2;
+            }),
+            info(&[exit]),
+        );
+        let mut result = None;
+        for _ in 0..200 {
+            if let Some(r) = s.step(input::RIGHT).result {
+                result = Some(r);
+                break;
+            }
+        }
+        assert_eq!(result, Some(LevelResult::Done));
+    }
+
+    #[test]
+    fn butler_turns_at_ledges() {
+        let level = make_level(|t, o, w| {
+            for x in 20..26 {
+                t[6 * w + x] = 1;
+            }
+            o[4 * w + 22] = 4;
+        });
+        let mut s = Sim::new(level, info(&[]));
+        s.run(0, 300);
+        let b = s.world.objects().iter().find(|o| o.kind == kind::BUTLER).unwrap();
+        assert!(b.y < 6 * TILE_U, "the Butler stays on its platform");
+    }
+
+    #[test]
+    fn map_walks_four_pixels_and_enters_with_a_button() {
+        let level = make_level(|_, o, w| o[10 * w + 9] = 3);
+        let mut world = World::new_map(&level, &graphics(), 0, None);
+        let (mut lv, inf) = (level.clone(), vec![TileInfo::default(); 2]);
+        let (mut inv, mut rng) = (Inventory::default(), Rng::with_table([0; 256]));
+        let x0 = world.keen().x;
+        world.step(input::RIGHT, &mut lv, &inf, &mut inv, &mut rng);
+        assert_eq!(world.keen().x - x0, 0x400, "4 px per frame");
+        for _ in 0..12 {
+            world.step(input::RIGHT, &mut lv, &inf, &mut inv, &mut rng);
+        }
+        assert_eq!(world.step(input::UP, &mut lv, &inf, &mut inv, &mut rng).map_code, None, "Up does not enter");
+        let code = world.step(input::JUMP, &mut lv, &inf, &mut inv, &mut rng).map_code;
+        assert_eq!(code, Some(3));
+    }
+
+    #[test]
+    fn map_gates_block() {
+        let level = make_level(|_, o, w| {
+            for y in 0..20 {
+                o[y * w + 9] = 0x8001;
+            }
+        });
+        let mut world = World::new_map(&level, &graphics(), 0, None);
+        let (mut lv, inf) = (level.clone(), vec![TileInfo::default(); 2]);
+        let (mut inv, mut rng) = (Inventory::default(), Rng::with_table([0; 256]));
+        for _ in 0..30 {
+            world.step(input::RIGHT, &mut lv, &inf, &mut inv, &mut rng);
+        }
+        assert!(world.keen().bbox()[2] < 9 * TILE_U, "the gate column blocks Keen");
+    }
+
+    #[test]
+    fn rng_upto_stays_in_range() {
+        let mut rng = Rng::with_table([0; 256]);
+        for n in [1, 0x80, 300, 255] {
+            for _ in 0..500 {
+                let r = rng.upto(n);
+                assert!((0..=n).contains(&r), "{r} > {n}");
+            }
+        }
     }
 }

@@ -183,14 +183,19 @@ fn read_input(window: &Window) -> u32 {
     if down(&[Key::Down, Key::S]) {
         bits |= input::DOWN;
     }
-    if down(&[Key::Space]) {
+    // The original layout: Ctrl jumps, Alt is the pogo, both together fire,
+    // Space shows the status screen. Z/X/C are alternatives.
+    if down(&[Key::LeftCtrl, Key::RightCtrl, Key::Z]) {
         bits |= input::JUMP;
     }
-    if down(&[Key::Enter]) {
-        bits |= input::STATUS;
+    if down(&[Key::LeftAlt, Key::RightAlt, Key::X]) {
+        bits |= input::POGO;
     }
-    if down(&[Key::LeftCtrl, Key::RightCtrl]) {
+    if down(&[Key::C]) {
         bits |= input::FIRE;
+    }
+    if down(&[Key::Space, Key::Enter]) {
+        bits |= input::STATUS;
     }
     bits
 }
