@@ -111,7 +111,9 @@ async function main() {
     ctx.putImageData(image, 0, 0);
     if (playing) {
       if (game.on_title()) {
-        status.textContent = 'Press Space to start.';
+        status.textContent = 'Press Space to continue.';
+      } else if (game.on_menu()) {
+        status.textContent = `Select difficulty: ${game.difficulty()} — ↑/↓ choose, Space starts.`;
       } else if (game.won()) {
         status.textContent = `You got all 4 ship parts and won! Score ${game.score()} — press Enter to play again.`;
       } else if (game.game_over()) {

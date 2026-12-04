@@ -70,6 +70,16 @@ impl WebGame {
         self.game.on_title()
     }
 
+    /// Whether the difficulty menu is showing.
+    pub fn on_menu(&self) -> bool {
+        self.game.on_menu()
+    }
+
+    /// The highlighted/chosen difficulty ("EASY"/"NORMAL"/"HARD").
+    pub fn difficulty(&self) -> String {
+        self.game.difficulty().to_string()
+    }
+
     /// Whether the player is on the overworld map.
     pub fn on_map(&self) -> bool {
         self.game.on_map()

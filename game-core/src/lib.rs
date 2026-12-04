@@ -58,8 +58,41 @@ enum Mode {
     Boot,
     /// The title screen; waits for the start button.
     Title,
+    /// The difficulty menu; Up/Down choose, Space/Jump confirms.
+    Menu,
     /// A level is loaded; renders the scrolling tile map.
     Playing,
+}
+
+/// The three skill levels offered on the menu, after the original. The level
+/// geometry is identical; difficulty sets how many lives Keen starts with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Difficulty {
+    Easy,
+    Normal,
+    Hard,
+}
+
+impl Difficulty {
+    /// The three menu options, in display order.
+    const ALL: [Difficulty; 3] = [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard];
+
+    fn label(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "EASY",
+            Difficulty::Normal => "NORMAL",
+            Difficulty::Hard => "HARD",
+        }
+    }
+
+    /// Starting lives: an easier game grants more second chances.
+    fn starting_lives(self) -> i32 {
+        match self {
+            Difficulty::Easy => 5,
+            Difficulty::Normal => 4,
+            Difficulty::Hard => 3,
+        }
+    }
 }
 
 /// The whole game state. Deterministic given its inputs.
@@ -104,6 +137,10 @@ pub struct Game {
     camera_x: i32,
     camera_y: i32,
     mode: Mode,
+    /// Chosen skill level (set from the menu).
+    difficulty: Difficulty,
+    /// Highlighted row on the difficulty menu (0..=2).
+    menu_index: usize,
     /// Indexed framebuffer; each byte is a 0..=15 index into [`EGA_PALETTE`].
     framebuffer: Box<[u8; FRAME]>,
     /// Fixed-timestep counter; drives the step-1 animation.
@@ -149,6 +186,9 @@ impl Game {
             camera_x: 0,
             camera_y: 0,
             mode: Mode::Boot,
+            difficulty: Difficulty::Normal,
+            menu_index: 1, // default highlight on NORMAL
+
             framebuffer: Box::new([0u8; FRAME]),
             tick: 0,
             input: 0,
@@ -221,7 +261,7 @@ impl Game {
         self.has_pogo = false;
         self.keys = [false; 4];
         self.won = false;
-        self.lives = START_LIVES;
+        self.lives = self.difficulty.starting_lives();
         self.game_over = false;
         self.mode = Mode::Playing;
 
@@ -287,9 +327,24 @@ impl Game {
             Mode::Boot => self.draw_test_pattern(),
             Mode::Title => {
                 self.draw_title();
-                // Space/Jump starts the game.
+                // Space/Jump advances to the difficulty menu.
                 if (input & input::JUMP != 0) && (prev & input::JUMP == 0) {
+                    self.mode = Mode::Menu;
+                }
+            }
+            Mode::Menu => {
+                let rising = |bit: u32| (input & bit != 0) && (prev & bit == 0);
+                if rising(input::UP) {
+                    self.menu_index = (self.menu_index + Difficulty::ALL.len() - 1) % Difficulty::ALL.len();
+                }
+                if rising(input::DOWN) {
+                    self.menu_index = (self.menu_index + 1) % Difficulty::ALL.len();
+                }
+                if rising(input::JUMP) || rising(input::FIRE) {
+                    self.difficulty = Difficulty::ALL[self.menu_index];
                     let _ = self.begin();
+                } else {
+                    self.draw_menu();
                 }
             }
             Mode::Playing => {
@@ -512,6 +567,21 @@ impl Game {
         matches!(self.mode, Mode::Title)
     }
 
+    /// Whether the difficulty menu is showing.
+    pub fn on_menu(&self) -> bool {
+        matches!(self.mode, Mode::Menu)
+    }
+
+    /// The highlighted/chosen difficulty label ("EASY"/"NORMAL"/"HARD").
+    pub fn difficulty(&self) -> &'static str {
+        let shown = if self.on_menu() {
+            Difficulty::ALL[self.menu_index]
+        } else {
+            self.difficulty
+        };
+        shown.label()
+    }
+
     /// The level currently being played (1..=16), or 0 on the map.
     pub fn current_level(&self) -> u32 {
         self.current_level as u32
@@ -693,7 +763,7 @@ impl Game {
                     }
                 }
             }
-            Mode::Title => out.fill(0.0), // silence on the title screen
+            Mode::Title | Mode::Menu => out.fill(0.0), // silence on the title/menu screens
             Mode::Playing => self.fill_sfx(out, sample_rate),
         }
     }
@@ -751,6 +821,35 @@ impl Game {
         draw_text(fb, fonts, centered(start, 1), 112, start, 1, Some(15));
         let keys = "ARROWS MOVE   SPACE JUMP   CTRL FIRE";
         draw_text(fb, fonts, centered(keys, 1), 140, keys, 1, Some(7));
+    }
+
+    fn draw_menu(&mut self) {
+        for b in self.framebuffer.iter_mut() {
+            *b = 1; // blue background, like the title
+        }
+        let Some(graphics) = self.graphics.as_ref() else { return };
+        let fonts = &graphics.fonts;
+        let fb: &mut [u8] = &mut self.framebuffer[..];
+        let centered = |text: &str, scale: i32| (WIDTH as i32 - text.len() as i32 * 8 * scale) / 2;
+
+        let title = "COMMANDER KEEN";
+        draw_text(fb, fonts, centered(title, 2), 24, title, 2, Some(15));
+        let prompt = "SELECT DIFFICULTY";
+        draw_text(fb, fonts, centered(prompt, 1), 64, prompt, 1, Some(14));
+
+        for (i, d) in Difficulty::ALL.iter().enumerate() {
+            let label = d.label();
+            let y = 92 + i as i32 * 16;
+            let x = centered(label, 1);
+            let selected = i == self.menu_index;
+            draw_text(fb, fonts, x, y, label, 1, Some(if selected { 15 } else { 7 }));
+            if selected {
+                draw_text(fb, fonts, x - 16, y, ">", 1, Some(14));
+            }
+        }
+
+        let hint = "UP DOWN CHOOSE   SPACE START";
+        draw_text(fb, fonts, centered(hint, 1), 160, hint, 1, Some(7));
     }
 
     fn draw_test_pattern(&mut self) {
@@ -885,6 +984,43 @@ mod tests {
         assert!(game.on_map());
         assert_eq!(game.levels_done(), 0, "restart clears progress");
         assert_eq!(game.lives(), START_LIVES);
+    }
+
+    #[test]
+    fn menu_picks_difficulty_and_sets_lives() {
+        if game_file("KEEN1.EXE").is_none() {
+            eprintln!("skipping: game/ not present");
+            return;
+        }
+        let mut game = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL01.CK1"] {
+            game.load_file(name, &game_file(name).unwrap());
+        }
+        game.title().expect("title");
+        assert!(game.on_title());
+
+        // Space opens the difficulty menu (default NORMAL highlighted).
+        game.tick(input::JUMP);
+        assert!(game.on_menu(), "Space opens the difficulty menu");
+        assert_eq!(game.difficulty(), "NORMAL");
+
+        // Up wraps to EASY; two Downs land on HARD. (A release between presses
+        // is needed for the rising-edge detection.)
+        game.tick(0);
+        game.tick(input::UP);
+        assert_eq!(game.difficulty(), "EASY");
+        game.tick(0);
+        game.tick(input::DOWN);
+        game.tick(0);
+        game.tick(input::DOWN);
+        assert_eq!(game.difficulty(), "HARD");
+
+        // Confirm: the game begins on the map with Hard's three lives.
+        game.tick(0);
+        game.tick(input::JUMP);
+        assert!(game.on_map(), "confirming starts the game");
+        assert!(!game.on_menu());
+        assert_eq!(game.lives(), 3, "Hard starts with three lives");
     }
 
     #[test]
