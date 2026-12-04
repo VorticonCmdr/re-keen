@@ -1854,3 +1854,24 @@ the other agents' area; names above for 1ab0..4a92 are from function roles in BR
 * Whether "Continue Game" should be shown/working in the web shell (needs persistent storage).
 * Exact meaning of SCORES fields 0x54/0x62 and save fields a944/a954 (zero in Keen 1).
 * Physical identity of part flags a8fa/a902/a8fc/a8fe (tiles 0x1c0..0x1c3 in that order).
+
+---------------------------------------------------------------------------------------------------
+## Replaying recorded input (verification method)
+
+`FUN_5ace` has a demo player: with `DS:94c4 = 1` it returns one byte per call from the buffer at the
+pointer `DS:80f4` (bit 0 button 1, bit 1 button 2, bits 2-5 direction 0..8), instead of reading the
+keyboard. Writing a byte stream at `DS:8103`, pointing `80f4` at it and setting `94c4 = 1` feeds the
+original exact per-frame input. An execute breakpoint at `1000:0239` (frame start; CS = 0x1F5 in a
+DOSBox session with DS = 0x152B) stops once per frame; there Keen's and all objects' state, the tics
+of the last frame (`DS:698c`) and the generator state (`4ecb`, `4fcd`, `4fcf`, `4fd1[18]`) can be read.
+The first stop in a level is a setup render before the level loop (no thinks, no input read), so
+recorded stop k+1 is game frame k. The pogo-air think calls `5ace` a second time, consuming an extra
+byte in those frames. Tics are 6 except the first frame after loading (15) and occasional slow frames.
+
+Results: two streams on level 2 (587 frames: walking, running jumps, jumps after landing, Alt, firing)
+and synced recordings of level 3 (114 frames up to Keen's death, all 14 objects) and level 8 (400 frames
+in god mode, 15 objects plus tank shots and splashes) match the port exactly, frame by frame, after four
+fixes the recordings exposed: the level-edge clamp tests the pre-move position (one-frame overshoot),
+the walk think starts the wind-up before steering as well as after, a fresh button 2 press stops Keen
+even without the pogo, and firing from the ground needs both buttons fresh.
+

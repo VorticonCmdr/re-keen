@@ -283,6 +283,16 @@ impl Rng {
         rng
     }
 
+    /// Load the original's generator state: the table index (`DS:4ecb`),
+    /// the 18 words at `DS:4fd1` and the two word indices (`DS:4fcd/4fcf`,
+    /// byte offsets / 2). Used to replay recordings of the original.
+    pub fn set_state(&mut self, index: u8, fib: [u16; 18], i: usize, j: usize) {
+        self.index = index;
+        self.fib = fib;
+        self.i = i.clamp(1, 17);
+        self.j = j.clamp(1, 17);
+    }
+
     /// `FUN_be70`: the next byte of the table.
     pub fn rnd(&mut self) -> i32 {
         self.index = self.index.wrapping_add(1);
@@ -732,8 +742,21 @@ impl World {
 
     /// Advance one game frame (6 tics).
     pub fn step(&mut self, input_bits: u32, level: &mut Level, info: &[TileInfo], inv: &mut Inventory, rng: &mut Rng) -> Events {
+        self.step_tics(input_bits, FRAME_TICS, level, info, inv, rng)
+    }
+
+    /// One frame lasting `tics` (the original measures it, up to 15; on any
+    /// fast machine it is 6). Used to replay recordings of the original.
+    pub fn step_tics(
+        &mut self,
+        input_bits: u32,
+        tics: i32,
+        level: &mut Level,
+        info: &[TileInfo],
+        inv: &mut Inventory,
+        rng: &mut Rng,
+    ) -> Events {
         let mut ev = Events::default();
-        let tics = FRAME_TICS;
         self.tic = self.tic.wrapping_add(tics as u32);
         let now = Buttons::from_input(input_bits);
         let prev = self.prev;
@@ -1414,19 +1437,25 @@ impl World {
         floor
     }
 
-    /// `FUN_33e1`: keep Keen inside the level; falling out kills him.
+    /// `FUN_33e1`: keep Keen inside the level; falling out kills him. It runs
+    /// after the move was computed but tests the position from before it:
+    /// Keen may overshoot a limit for one frame, then is put back on it with
+    /// that frame's motion cancelled.
     fn clamp_keen(&mut self, o: &mut Obj, f: &mut Frame) {
-        let (nx, ny) = (o.x + o.dx, o.y + o.dy);
+        let (nx, ny) = (o.x, o.y);
         if nx < 0x2008 {
-            o.dx = 0x2008 - o.x;
+            o.x = 0x2008;
+            o.dx = 0;
             o.vx = 0;
         }
         if nx > (self.width - 3) << 12 {
-            o.dx = ((self.width - 3) << 12) - o.x;
+            o.x = (self.width - 3) << 12;
+            o.dx = 0;
             o.vx = 0;
         }
         if ny < 0x2000 {
-            o.dy = 0x2000 - o.y;
+            o.y = 0x2000;
+            o.dy = 0;
             o.vy = 0;
         }
         if ny > self.height << 12 && !self.fall_pending && o.think != Think::KeenDying {
@@ -1445,6 +1474,12 @@ impl World {
         let tics = f.tics;
         let anim16 = (self.tic >> 4) as i32;
         let floor = Self::floor_type(o, f);
+        // The original starts the wind-up twice: here, which stops Keen
+        // before this frame's steering, and again after the move, which keeps
+        // that frame's small speed. The rest of the walk think still runs.
+        if f.now.b1 {
+            self.start_windup(o);
+        }
         let mut dir = f.now.dir;
         if floor < 3 {
             dir = Self::steer(o, f.now, 2, tics);
@@ -1487,18 +1522,24 @@ impl World {
             o.think = Think::KeenAir;
             return;
         }
-        if f.now.b1 && !f.now.b2 {
+        if f.now.b1 {
             self.start_windup(o);
         }
-        if f.now.b2 && !f.prev.b2 && !f.now.b1 && f.inv.pogo {
+        // A fresh Alt press stops Keen even without the pogo stick; with it
+        // he mounts the pogo (overriding a wind-up started this frame).
+        if f.now.b2 && !f.prev.b2 {
             o.timer = 0;
             o.aux = o.vx;
             o.vx = 0;
-            // The base sprite is left over from the last jump, so the first
-            // compressed frame shows a jump or walk frame, as in the original.
-            o.think = Think::KeenPogoGround;
+            if f.inv.pogo {
+                // The base sprite is left over from the last jump, so the first
+                // compressed frame shows a jump or walk frame, as in the original.
+                o.think = Think::KeenPogoGround;
+            }
         }
-        if f.now.b1 && f.now.b2 && !(f.prev.b1 && f.prev.b2) {
+        // Firing from the ground needs both buttons freshly pressed; with one
+        // already held Keen winds up and fires from the wind-up next frame.
+        if f.now.b1 && f.now.b2 && !f.prev.b1 && !f.prev.b2 {
             self.start_shoot(o);
         }
     }
@@ -2012,6 +2053,61 @@ mod tests {
         let x0 = s.keen().x;
         s.step(input::RIGHT);
         assert_eq!(s.keen().x - x0, 11 * 120, "about 5.16 px per frame at top speed");
+    }
+
+    #[test]
+    fn the_level_edge_clamp_lets_keen_overshoot_for_one_frame() {
+        // FUN_33e1 tests the position from before the move: recorded in
+        // DOSBox on level 2, Keen ran 174 units past x = (W-3)<<12 and was
+        // put back on it the next frame.
+        // Clear the inner wall column so the clamp, not a wall, stops Keen.
+        let open = |t: &mut Vec<u16>, _: &mut Vec<u16>, w: usize| (2..12).for_each(|y| t[y * w + w - 2] = 0);
+        let mut s = Sim::new(make_level(open), info(&[]));
+        let limit = (40 - 3) << 12;
+        let mut xs = Vec::new();
+        for _ in 0..120 {
+            s.step(input::RIGHT);
+            xs.push(s.keen().x);
+        }
+        let over = xs.iter().position(|&x| x > limit).expect("overshoots");
+        assert_eq!(xs[over + 1], limit, "put back on the limit next frame");
+        // Held against the edge, every overshoot is followed by the limit.
+        for w in xs[over..].windows(2) {
+            assert!(w[0] == limit || w[1] == limit, "{w:?}");
+        }
+    }
+
+    #[test]
+    fn a_jump_or_alt_press_stops_keen_first() {
+        // Both were wrong until replayed against recordings of the original:
+        // the wind-up starts before the frame's steering (so a moving Keen
+        // stops at once), and a fresh Alt press stops him even without a pogo.
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.run(0, 4);
+        s.run(input::RIGHT, 20);
+        let x0 = s.keen().x;
+        s.step(input::JUMP);
+        assert_eq!(s.keen().x, x0, "no slide on the first wind-up frame");
+        assert_eq!(s.keen().think, Think::KeenWindup);
+
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.run(0, 4);
+        s.run(input::RIGHT, 20);
+        s.step(input::RIGHT | input::POGO);
+        let x0 = s.keen().x;
+        s.step(input::RIGHT | input::POGO);
+        assert_eq!(s.keen().x - x0, 102, "accelerates again from rest");
+    }
+
+    #[test]
+    fn firing_from_the_ground_needs_both_buttons_fresh() {
+        let mut s = Sim::new(make_level(|_, _, _| {}), info(&[]));
+        s.run(0, 4);
+        s.step(input::POGO);
+        s.step(input::POGO | input::JUMP);
+        assert_eq!(s.keen().think, Think::KeenWindup, "Alt was already held");
+        s.step(input::POGO | input::JUMP);
+        assert_eq!(s.keen().think, Think::KeenShoot, "the wind-up fires next frame");
     }
 
     #[test]
