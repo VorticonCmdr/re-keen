@@ -32,6 +32,21 @@ async function main() {
 
   const wasm = await init();          // resolves to exports, including `memory`
   const game = new WebGame();
+
+  // Load the real tiles + LEVEL01 and start playing. Falls back to the step-1
+  // test pattern if the files are unavailable (e.g. a production build without
+  // the dev-server loader). Done before the framebuffer view is taken, since
+  // decoding grows wasm memory.
+  let playing = false;
+  let loadError = '';
+  try {
+    await loadLevel(game);
+    playing = true;
+  } catch (err) {
+    loadError = err?.message ?? String(err);
+    console.warn('Level load failed; showing the test pattern instead:', err);
+  }
+
   const image = ctx.createImageData(WIDTH, HEIGHT);
   const frameBytes = WIDTH * HEIGHT * 4;
 
@@ -74,39 +89,91 @@ async function main() {
     requestAnimationFrame(loop);
   };
   requestAnimationFrame(loop);
-  status.textContent = 'Running — click “Enable sound” for the test tone.';
+  status.textContent = playing
+    ? 'LEVEL01 — arrow keys scroll the map. “Enable sound” for the test tone.'
+    : `Test pattern${loadError ? ` (no game files: ${loadError})` : ''} — arrow keys move the box.`;
 
   // --- audio (started on a user gesture) --------------------------------
   const audioButton = document.getElementById('audio');
   let audioContext = null;
   audioButton.addEventListener('click', async () => {
     if (audioContext) {
+      clearInterval(audioContext._feedTimer);
       await audioContext.close();
       audioContext = null;
       audioButton.textContent = 'Enable sound';
       return;
     }
-    audioContext = await startAudio(game);
-    audioButton.textContent = 'Mute sound';
+    try {
+      audioContext = await startAudio(game);
+      audioButton.textContent = 'Mute sound';
+    } catch (err) {
+      console.error('Audio failed:', err);
+      status.textContent = `Sound unavailable: ${err?.message ?? err}`;
+    }
   });
+}
+
+// Load EGAHEAD + EGALATCH (tiles) and LEVEL01 from the Vite dev server's
+// local-game endpoint, hand the bytes to the core, and start the level.
+async function loadLevel(game) {
+  const base = import.meta.env.BASE_URL;
+  const listing = await fetch(`${base}__local_game/`);
+  if (!listing.ok || !listing.headers.get('content-type')?.includes('application/json')) {
+    throw new Error('local files unavailable');
+  }
+  const names = await listing.json();
+  for (const want of ['EGAHEAD.CK1', 'EGALATCH.CK1', 'LEVEL01.CK1']) {
+    const actual = names.find((n) => n.toUpperCase() === want);
+    if (!actual) throw new Error(`missing ${want}`);
+    const res = await fetch(`${base}__local_game/${encodeURIComponent(actual)}`);
+    if (!res.ok) throw new Error(`could not read ${actual}`);
+    game.load_file(want, new Uint8Array(await res.arrayBuffer()));
+  }
+  game.begin(); // throws with a message if decoding fails
 }
 
 async function startAudio(game) {
   const context = new AudioContext();
-  await context.audioWorklet.addModule(new URL('./game-audio-worklet.js', import.meta.url));
-  const node = new AudioWorkletNode(context, 'game-audio', { outputChannelCount: [1] });
-  node.connect(context.destination);
-
+  if (context.state === 'suspended') await context.resume();
   const sampleRate = context.sampleRate;
-  const BLOCK = 2048;
-  const feed = () => {
-    const block = game.fill_audio(BLOCK, sampleRate); // fresh Float32Array
-    node.port.postMessage(block, [block.buffer]);     // transfer ownership
+
+  // Preferred path: an AudioWorklet pulls sample blocks from the core. It needs
+  // a secure context (https or localhost), so it is unavailable over plain HTTP
+  // on a LAN address.
+  if (context.audioWorklet && window.isSecureContext) {
+    await context.audioWorklet.addModule(new URL('./game-audio-worklet.js', import.meta.url));
+    const node = new AudioWorkletNode(context, 'game-audio', { outputChannelCount: [1] });
+    node.connect(context.destination);
+    const BLOCK = 2048;
+    const feed = () => {
+      const block = game.fill_audio(BLOCK, sampleRate); // fresh Float32Array
+      node.port.postMessage(block, [block.buffer]);     // transfer ownership
+    };
+    feed();
+    feed();                                             // prime two blocks
+    context._feedTimer = setInterval(feed, (BLOCK / sampleRate) * 500);
+    return context;
+  }
+
+  // Fallback (works over LAN HTTP): schedule short buffers back-to-back. The
+  // core keeps audio phase across calls, so the blocks join seamlessly.
+  const BLOCK = 4096;
+  let nextTime = context.currentTime + 0.08;
+  const schedule = () => {
+    while (nextTime < context.currentTime + 0.25) {
+      const block = game.fill_audio(BLOCK, sampleRate);
+      const buffer = context.createBuffer(1, BLOCK, sampleRate);
+      buffer.copyToChannel(block, 0);
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      source.start(nextTime);
+      nextTime += BLOCK / sampleRate;
+    }
   };
-  feed();
-  feed();                                             // prime two blocks
-  const ms = (BLOCK / sampleRate) * 1000;
-  node.port._timer = setInterval(feed, ms * 0.5);     // keep the queue ahead
+  schedule();
+  context._feedTimer = setInterval(schedule, 80);
   return context;
 }
 

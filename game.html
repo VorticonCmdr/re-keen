@@ -7,16 +7,16 @@
   <link rel="stylesheet" href="./src/game.css">
 </head>
 <body>
-  <h1>Commander Keen 1 <span class="tag">web shell · step 1</span></h1>
+  <h1>Commander Keen 1 <span class="tag">web shell · step 3</span></h1>
   <canvas id="screen" width="320" height="200" aria-label="Game screen"></canvas>
   <div class="controls">
     <button id="audio" type="button">Enable sound</button>
     <span id="status" role="status">Loading core…</span>
   </div>
   <p class="hint">
-    Arrow keys move the box; Space (jump) turns it yellow — the core reads the
-    host input bitfield. The scene is a test pattern: all 16 EGA colours, a
-    marching line, and the moving box, proving the host/core loop end to end.
+    The Rust core decodes the original EGALATCH tiles and LEVEL01, and renders
+    the map into a 320×200 framebuffer. Arrow keys scroll the camera. If the
+    game files aren’t available it falls back to the step-1 test pattern.
   </p>
   <script type="module" src="./src/game.js"></script>
 </body>

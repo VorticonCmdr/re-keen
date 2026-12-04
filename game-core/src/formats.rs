@@ -301,6 +301,202 @@ pub fn read_level(bytes: &[u8]) -> DecodeResult<Level> {
 }
 
 // ---------------------------------------------------------------------------
+// EGA graphics header and planar images
+// ---------------------------------------------------------------------------
+
+/// Trim at the first NUL and surrounding whitespace (matches the JS `ascii`).
+fn ascii(bytes: &[u8]) -> String {
+    let text: String = bytes.iter().map(|&b| b as char).collect();
+    text.split('\0').next().unwrap_or("").trim().to_string()
+}
+
+/// A named still bitmap entry in the EGA header's bitmap table.
+#[derive(Debug, Clone)]
+pub struct BitmapInfo {
+    pub id: usize,
+    pub name: String,
+    pub width: usize,
+    pub height: usize,
+    pub offset: usize,
+}
+
+/// A named sprite frame entry, with its collision box in pixels.
+#[derive(Debug, Clone)]
+pub struct SpriteInfo {
+    pub id: usize,
+    pub name: String,
+    pub width: usize,
+    pub height: usize,
+    pub offset: usize,
+    pub hitbox: [f32; 4],
+}
+
+/// The decoded EGAHEAD table: plane sizes, counts and offsets for the font,
+/// tile, bitmap and sprite data within the (decompressed) latch/sprite planes.
+#[derive(Debug, Clone)]
+pub struct EgaHeader {
+    pub latch_plane: usize,
+    pub sprite_plane: usize,
+    pub font_count: usize,
+    pub font_offset: usize,
+    pub tile_count: usize,
+    pub tile_offset: usize,
+    pub bitmap_count: usize,
+    pub bitmap_offset: usize,
+    pub sprite_count: usize,
+    pub sprite_offset: usize,
+    pub compression: u16,
+    pub bitmaps: Vec<BitmapInfo>,
+    pub sprites: Vec<SpriteInfo>,
+}
+
+/// Parse EGAHEAD.CK1. This distribution uses the 64-byte header variant (six
+/// reserved bytes at offset 28), detected from the bitmap table pointer.
+pub fn read_ega_header(bytes: &[u8]) -> DecodeResult<EgaHeader> {
+    if bytes.len() < 48 {
+        return err("Truncated EGA header");
+    }
+    let u16 = |at: usize| u16le(bytes, at) as usize;
+    let u32 = |at: usize| u32le(bytes, at) as usize;
+
+    let bitmap_table = u32(8);
+    let sprite_table = u32(12);
+    let shift = if bitmap_table == 64 { 6 } else { 0 };
+
+    let mut header = EgaHeader {
+        latch_plane: u32(0),
+        sprite_plane: u32(4),
+        font_count: u16(16),
+        font_offset: u32(18),
+        tile_count: u16(28 + shift),
+        tile_offset: u32(30 + shift),
+        bitmap_count: u16(34 + shift),
+        bitmap_offset: u32(36 + shift),
+        sprite_count: u16(40 + shift),
+        sprite_offset: u32(42 + shift),
+        compression: u16le(bytes, 46 + shift),
+        bitmaps: Vec::new(),
+        sprites: Vec::new(),
+    };
+
+    if !(header.latch_plane > 0 && header.sprite_plane > 0) {
+        return err("Invalid graphics plane lengths");
+    }
+    if bitmap_table + header.bitmap_count * 16 > bytes.len() {
+        return err("Bitmap table exceeds header");
+    }
+    if sprite_table + header.sprite_count * 128 > bytes.len() {
+        return err("Sprite table exceeds header");
+    }
+
+    for i in 0..header.bitmap_count {
+        let o = bitmap_table + i * 16;
+        header.bitmaps.push(BitmapInfo {
+            id: i,
+            name: ascii(&bytes[o + 8..o + 16]),
+            width: u16(o) * 8,
+            height: u16(o + 2),
+            offset: header.bitmap_offset + u32(o + 4),
+        });
+    }
+    for i in 0..header.sprite_count {
+        let o = sprite_table + i * 128;
+        header.sprites.push(SpriteInfo {
+            id: i,
+            name: ascii(&bytes[o + 16..o + 28]),
+            width: u16(o) * 8,
+            height: u16(o + 2),
+            offset: header.sprite_offset + u16(o + 6) * 16 + u16(o + 4),
+            hitbox: [8, 10, 12, 14].map(|n| u16(o + n) as f32 / 256.0),
+        });
+    }
+    Ok(header)
+}
+
+/// A planar image decoded to one colour index (0..=15) per pixel, plus an
+/// optional transparency mask (`true` = background preserved) for masked sprites.
+#[derive(Debug, Clone)]
+pub struct PlanarImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+    pub mask: Option<Vec<bool>>,
+}
+
+/// Decode a region of EGA planar data. Four bit-planes give the colour index,
+/// MSB-first within each byte; a fifth plane (`masked`) is the AND transparency
+/// mask. `plane_size` is the stride between planes (the whole latch/sprite plane).
+pub fn decode_planar(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    offset: usize,
+    plane_size: usize,
+    masked: bool,
+) -> DecodeResult<PlanarImage> {
+    if !(width > 0 && height > 0 && width % 8 == 0 && width * height <= 4 * 1024 * 1024) {
+        return err("Invalid image dimensions");
+    }
+    let length = width / 8 * height;
+    let planes = if masked { 5 } else { 4 };
+    if !(offset + length <= plane_size
+        && (planes - 1) * plane_size + offset + length <= data.len())
+    {
+        return err("Image extends beyond graphics planes");
+    }
+
+    let mut pixels = vec![0u8; width * height];
+    let mut mask = if masked { Some(vec![false; width * height]) } else { None };
+    for pixel in 0..width * height {
+        let at = offset + (pixel >> 3);
+        let bit = 128u8 >> (pixel & 7);
+        let mut colour = 0u8;
+        for plane in 0..4 {
+            if data[at + plane * plane_size] & bit != 0 {
+                colour |= 1 << plane;
+            }
+        }
+        pixels[pixel] = colour;
+        if let Some(mask) = mask.as_mut() {
+            // EGA AND mask: a set bit preserves (shows) the background.
+            mask[pixel] = data[at + 4 * plane_size] & bit != 0;
+        }
+    }
+    Ok(PlanarImage { width, height, pixels, mask })
+}
+
+/// The decoded graphics the game renders with. Step 3 populates the 16x16 tile
+/// set (each a 256-byte indexed bitmap); fonts, bitmaps and masked sprites are
+/// decoded as later steps need them.
+#[derive(Debug, Clone)]
+pub struct Graphics {
+    pub header: EgaHeader,
+    pub tiles: Vec<Vec<u8>>,
+}
+
+/// Decode EGAHEAD + EGALATCH into the tile set, decompressing the latch plane
+/// (LZW) when the header's compression flag is set.
+pub fn read_graphics(ega_head: &[u8], ega_latch: &[u8]) -> DecodeResult<Graphics> {
+    let header = read_ega_header(ega_head)?;
+    let latch = if header.compression & 2 != 0 {
+        decode_lzw(ega_latch)?
+    } else {
+        ega_latch.to_vec()
+    };
+    if latch.len() != header.latch_plane * 4 {
+        return err("Graphics plane sizes do not match the header");
+    }
+
+    let mut tiles = Vec::with_capacity(header.tile_count);
+    for id in 0..header.tile_count {
+        let image =
+            decode_planar(&latch, 16, 16, header.tile_offset + id * 32, header.latch_plane, false)?;
+        tiles.push(image.pixels);
+    }
+    Ok(Graphics { header, tiles })
+}
+
+// ---------------------------------------------------------------------------
 // PKLite (executable unpacker)
 // ---------------------------------------------------------------------------
 
@@ -617,6 +813,18 @@ mod tests {
     }
 
     #[test]
+    fn planar_weights_order_and_mask() {
+        // Same vector as the JS planar test: plane 0..3 then the AND mask plane.
+        let image = decode_planar(&[128, 64, 32, 16, 8], 8, 1, 0, 1, true).unwrap();
+        assert_eq!(image.pixels[0], 1); // plane 0 set -> blue
+        assert_eq!(image.pixels[1], 2); // plane 1 set -> green
+        let mask = image.mask.unwrap();
+        assert!(!mask[0]); // opaque
+        assert!(mask[4]); // mask plane set -> transparent
+        assert!(decode_planar(&[0], 8, 1, 0, 1, false).unwrap_err().0.contains("beyond"));
+    }
+
+    #[test]
     fn rejects_short_mz() {
         assert!(read_mz(&[0u8; 8]).unwrap_err().0.contains("MZ"));
     }
@@ -671,5 +879,35 @@ mod tests {
         assert_eq!(level.tiles.iter().map(|&t| t as u64).sum::<u64>(), 417_789);
         assert_eq!(level.objects.iter().map(|&t| t as u64).sum::<u64>(), 263);
         assert!(level.tiles.iter().all(|&t| t < 611));
+    }
+
+    #[test]
+    fn golden_graphics() {
+        let Some(head) = game_file("EGAHEAD.CK1") else {
+            eprintln!("skipping golden_graphics: game/ not present");
+            return;
+        };
+        let header = read_ega_header(&head).unwrap();
+        assert_eq!(header.compression, 3);
+        assert_eq!(header.latch_plane, 29920);
+        assert_eq!(header.sprite_plane, 6320);
+        assert_eq!((header.font_count, header.font_offset), (256, 0));
+        assert_eq!((header.tile_count, header.tile_offset), (611, 2048));
+        assert_eq!((header.bitmap_count, header.bitmap_offset), (18, 21600));
+        assert_eq!((header.sprite_count, header.sprite_offset), (119, 0));
+        assert_eq!(header.bitmaps.len(), 18);
+        assert_eq!(header.sprites.len(), 119);
+
+        let graphics = read_graphics(&head, &game_file("EGALATCH.CK1").unwrap()).unwrap();
+        assert_eq!(graphics.tiles.len(), 611);
+        for tile in &graphics.tiles {
+            assert_eq!(tile.len(), 256);
+            assert!(tile.iter().all(|&c| c < 16));
+        }
+        // Byte-sums of the colour indices match those from the JS decoder.
+        let total: u64 = graphics.tiles.iter().flatten().map(|&c| c as u64).sum();
+        assert_eq!(total, 960_833);
+        assert!(graphics.tiles[0][..16].iter().all(|&c| c == 0)); // tile 0 top row
+        assert_eq!(graphics.tiles[1].iter().map(|&c| c as u64).sum::<u64>(), 3_105);
     }
 }

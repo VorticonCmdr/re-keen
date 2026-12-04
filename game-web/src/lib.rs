@@ -34,6 +34,17 @@ impl WebGame {
         HEIGHT
     }
 
+    /// Hand the core a game file's bytes (the host does the file I/O).
+    pub fn load_file(&mut self, name: &str, bytes: &[u8]) {
+        self.game.load_file(name, bytes);
+    }
+
+    /// Decode the loaded graphics and first level and start playing. Throws
+    /// (rejects) with a message if a required file is missing or fails to decode.
+    pub fn begin(&mut self) -> Result<(), String> {
+        self.game.begin()
+    }
+
     /// Advance one fixed step with the host's input bitfield, then expand the
     /// indexed framebuffer into the RGBA buffer for presentation.
     pub fn tick(&mut self, input: u32) {
