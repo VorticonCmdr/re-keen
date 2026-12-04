@@ -246,6 +246,8 @@ pub struct World {
     ammo: u32,
     has_pogo: bool,
     pogo: bool,
+    /// Facing on the overworld map: 0=down, 1=up, 2=left, 3=right.
+    map_dir: u8,
     prev_input: u32,
     spawn_x: f32,
     spawn_y: f32,
@@ -358,6 +360,7 @@ impl World {
             ammo: START_AMMO,
             has_pogo: false,
             pogo: false,
+            map_dir: 0,
             prev_input: 0,
             spawn_x: x,
             spawn_y: y,
@@ -557,7 +560,6 @@ impl World {
             && (self.prev_input & (input::UP | input::JUMP)) == 0;
         self.prev_input = input;
 
-        let p = &mut self.player;
         let vx = match (left, right) {
             (true, false) => -WALK_SPEED,
             (false, true) => WALK_SPEED,
@@ -568,11 +570,19 @@ impl World {
             (false, true) => WALK_SPEED,
             _ => 0.0,
         };
+        // Face the way Keen is walking (horizontal wins over vertical).
         if vx < 0.0 {
-            p.facing = Facing::Left;
+            self.player.facing = Facing::Left;
+            self.map_dir = 2;
         } else if vx > 0.0 {
-            p.facing = Facing::Right;
+            self.player.facing = Facing::Right;
+            self.map_dir = 3;
+        } else if vy < 0.0 {
+            self.map_dir = 1;
+        } else if vy > 0.0 {
+            self.map_dir = 0;
         }
+        let p = &mut self.player;
         p.vx = vx;
         move_x(&mut p.x, p.y, &mut p.vx, p.w, p.h, vx, level, info);
         p.vy = vy;
@@ -691,10 +701,25 @@ impl World {
             // Keen's two-frame "shocked and falling" death pose.
             return format!("KEENISDEAD{}", (p.anim / 6) % 2 + 1);
         }
+        // On the overworld, use the dedicated four-direction map sprites.
+        if self.kind == WorldKind::Map {
+            let d = match self.map_dir {
+                1 => 'U',
+                2 => 'L',
+                3 => 'R',
+                _ => 'D',
+            };
+            let frame = if p.vx != 0.0 || p.vy != 0.0 { (p.anim / 6) % 4 + 1 } else { 1 };
+            return format!("MAPKEEN{d}{frame}");
+        }
         let dir = match p.facing {
             Facing::Right => 'R',
             Facing::Left => 'L',
         };
+        // On the pogo stick Keen holds a two-frame bouncing pose.
+        if self.pogo {
+            return format!("KEENPOGO{dir}{}", (p.anim / 6) % 2 + 1);
+        }
         if !p.on_ground {
             format!("KEENJUMP{dir}{}", if p.vy < 0.0 { 1 } else { 4 })
         } else if p.vx != 0.0 {
