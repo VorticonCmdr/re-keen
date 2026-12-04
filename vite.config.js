@@ -38,6 +38,9 @@ export default defineConfig({
   base: './',
   publicDir: false,
   plugins: [localGameFiles()],
+  // Cargo's target/ holds tens of thousands of files that change on every
+  // build; watching it keeps the dev server busy and slows every request.
+  server: { watch: { ignored: ['**/target/**', '**/dist/**'] } },
   build: {
     rollupOptions: {
       input: { index: resolve('index.html'), viewer: resolve('viewer.html'), level: resolve('level.html'), game: resolve('game.html') },
