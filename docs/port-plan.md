@@ -128,13 +128,20 @@ Original scope:
 - In-game hotkeys (Esc quit window, F2 sound, F5 save on the map), cheats, all
   remaining sound triggers, window drawing with the font's frame glyphs.
 
-## Phase 6: Verification and wrap-up
+## Phase 6: Verification and wrap-up — done
 
-- Compare against the original in DOSBox, level by level: record an input
-  sequence, then check positions and screenshots on both sides.
-- Play through all 16 levels to the ending on web and desktop.
-- Update the README and split the game commits from the viewer/editor work into
-  a clean PR.
+- Compared against the original in DOSBox, level by level: input fed to the
+  original's demo player and replayed on the port. All 16 levels match object
+  for object and frame for frame up to their end (after nine fixes the
+  recordings exposed; see the RE notes, "Replaying recorded input"). The exit
+  door's over-Keen tiles were checked frame by frame as well.
+- Played through all 16 levels to the ending: `game-core/examples/playthrough.rs`
+  drives `Game` through the calls both shells make, from the title through every
+  level, the finale and the ending text to a ranked score written to
+  `SCORES.CK1`. The web and desktop shells only translate input and present
+  frames and sound.
+- Documented the port in `docs/game-port.md`. The game commits touch only game
+  files and these docs, so they separate cleanly from the viewer/editor work.
 
 ## Verification setup
 
