@@ -1926,7 +1926,7 @@ mod tests {
             bitmaps: vec![],
             sprites: vec![],
         };
-        Graphics { header, tiles: vec![vec![0; 256], vec![0; 256]], sprites, fonts: Vec::new() }
+        Graphics { header, tiles: vec![vec![0; 256], vec![0; 256]], sprites, fonts: Vec::new(), bitmaps: Vec::new() }
     }
 
     /// A 40x20 level with solid borders and a floor from row 12; Keen starts

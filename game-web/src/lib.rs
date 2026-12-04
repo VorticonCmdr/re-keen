@@ -6,7 +6,7 @@
 //! once per tick into a buffer that lives in wasm linear memory, so JS can view
 //! it zero-copy via `frame_ptr`/`frame_len`.
 
-use game_core::{Game, EGA_PALETTE, HEIGHT, WIDTH};
+use game_core::{Game, Key, EGA_PALETTE, HEIGHT, WIDTH};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -14,6 +14,8 @@ pub struct WebGame {
     game: Game,
     /// RGBA output, `WIDTH * HEIGHT * 4` bytes, refreshed each `tick`.
     rgba: Vec<u8>,
+    /// Files the game wrote, waiting for the page to store them.
+    writes: Vec<(String, Vec<u8>)>,
 }
 
 #[wasm_bindgen]
@@ -23,6 +25,7 @@ impl WebGame {
         WebGame {
             game: Game::new(),
             rgba: vec![0u8; WIDTH * HEIGHT * 4],
+            writes: Vec::new(),
         }
     }
 
@@ -91,9 +94,41 @@ impl WebGame {
         self.game.on_keens_left()
     }
 
-    /// Whether the story screen is showing.
-    pub fn on_story(&self) -> bool {
-        self.game.on_story()
+    /// Whether a text viewer (story, help, previews, ending) is showing.
+    pub fn on_viewer(&self) -> bool {
+        self.game.on_viewer()
+    }
+
+    /// A key went down or up; `name` is `KeyboardEvent.key`. Returns whether
+    /// the core uses the key (the page then suppresses the browser default).
+    pub fn key_event(&mut self, name: &str, down: bool) -> bool {
+        let Some(key) = Key::from_name(name) else { return false };
+        if down {
+            self.game.key_down(key);
+        } else {
+            self.game.key_up(key);
+        }
+        true
+    }
+
+    /// Collect the files written since the last call; returns how many.
+    /// Read them with `write_name`/`write_bytes`.
+    pub fn take_writes(&mut self) -> usize {
+        self.writes = self.game.take_writes();
+        self.writes.len()
+    }
+
+    pub fn write_name(&self, i: usize) -> String {
+        self.writes.get(i).map(|w| w.0.clone()).unwrap_or_default()
+    }
+
+    pub fn write_bytes(&self, i: usize) -> Vec<u8> {
+        self.writes.get(i).map(|w| w.1.clone()).unwrap_or_default()
+    }
+
+    /// The player chose "Quit to DOS".
+    pub fn quit_requested(&self) -> bool {
+        self.game.quit_requested()
     }
 
     /// Whether the help screen is showing.

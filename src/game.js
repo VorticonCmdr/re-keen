@@ -73,36 +73,26 @@ async function main() {
   // --- input -------------------------------------------------------------
   let input = 0;
   const onKey = (down) => (e) => {
+    if (!playing) return;
     const bit = KEYS[e.code];
-    if (bit === undefined) return;
-    input = down ? input | bit : input & ~bit;
-    e.preventDefault();
+    if (bit !== undefined) input = down ? input | bit : input & ~bit;
+    // Typed keys feed menus, prompts, name entry, hotkeys and cheats.
+    const used = game.key_event(e.key, down);
+    if (bit !== undefined || used || e.key === 'Alt') e.preventDefault();
   };
   window.addEventListener('keydown', onKey(true));
   window.addEventListener('keyup', onKey(false));
-  // Enter restarts when over/won; S saves, L loads (92-byte Keen save format,
-  // kept in localStorage as base64).
-  const SAVE_KEY = 'keen1-save';
-  window.addEventListener('keydown', (e) => {
-    if (!playing) return;
-    if (e.code === 'Enter' && (game.game_over() || game.won())) {
-      try { game.restart(); input = 0; } catch (err) { console.error('restart failed', err); }
-    } else if (e.code === 'KeyS') {
+  window.addEventListener('blur', () => { input = 0; });
+
+  // Files the game writes (SCORES.CK1, SAVEDn.CK1) live in localStorage.
+  const storeWrites = () => {
+    const n = game.take_writes();
+    for (let i = 0; i < n; i += 1) {
       try {
-        localStorage.setItem(SAVE_KEY, btoa(String.fromCharCode(...game.save())));
-        console.log('game saved');
-      } catch (err) { console.error('save failed', err); }
-    } else if (e.code === 'KeyL') {
-      const stored = localStorage.getItem(SAVE_KEY);
-      if (stored) {
-        try {
-          game.load_save(Uint8Array.from(atob(stored), (c) => c.charCodeAt(0)));
-          input = 0;
-          console.log('game loaded');
-        } catch (err) { console.error('load failed', err); }
-      }
+        localStorage.setItem(FILE_PREFIX + game.write_name(i), toBase64(game.write_bytes(i)));
+      } catch (err) { console.error('could not store', game.write_name(i), err); }
     }
-  });
+  };
 
   // --- fixed-timestep loop ----------------------------------------------
   let accumulator = 0;
@@ -114,36 +104,30 @@ async function main() {
     while (accumulator >= TICK_MS && steps < MAX_STEPS) {
       game.tick(input);
       accumulator -= TICK_MS;
+      if (playing && game.quit_requested()) {
+        // "Quit to DOS": there is no DOS here, so start over at the title.
+        game.title();
+        input = 0;
+      }
       steps += 1;
     }
     if (accumulator > TICK_MS * MAX_STEPS) accumulator = 0; // drop a long stall
+    if (playing) storeWrites();
     image.data.set(freshFrame());
     ctx.putImageData(image, 0, 0);
     const border = game.border_css();
     if (border !== lastBorder) canvas.style.borderColor = lastBorder = border;
     if (playing) {
-      if (game.on_title()) {
-        status.textContent = 'Press Space to continue.';
-      } else if (game.on_menu()) {
-        status.textContent = 'Main menu — ↑/↓ choose, Space selects (New Game · Story · Help).';
-      } else if (game.on_status()) {
-        status.textContent = 'Status — press any key to continue.';
-      } else if (game.on_keens_left()) {
-        status.textContent = 'Keens left — press any key.';
-      } else if (game.on_story()) {
-        status.textContent = 'Story — press Space to return to the menu.';
-      } else if (game.on_help()) {
-        status.textContent = 'Help — press Space to return to the menu.';
-      } else if (game.won()) {
-        status.textContent = `You got all 4 ship parts and won! Score ${game.score()} — press Enter to play again.`;
-      } else if (game.game_over()) {
-        status.textContent = `Game over · Score ${game.score()} — press Enter to play again.`;
+      if (game.on_title() || game.on_menu()) {
+        status.textContent = 'Arrows choose, Space or Enter selects, F1 help, Esc quits.';
+      } else if (game.on_viewer()) {
+        status.textContent = 'Arrows and Page Up/Down scroll, Esc returns.';
       } else if (game.on_map()) {
-        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · ${game.lives()} lives · Score ${game.score()} — arrows walk, Ctrl/Alt enters, Space status, S/L save/load.`;
+        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels — Ctrl enters a level, Space status, F5 save, F1 help, Esc quit.`;
+      } else if (game.current_level() > 0) {
+        status.textContent = `Level ${game.current_level()} — arrows move, Ctrl jumps, Alt pogo, Ctrl+Alt fires, Space status.`;
       } else {
-        const n = String(game.current_level()).padStart(2, '0');
-        const pogo = game.has_pogo() ? (game.pogo_active() ? ' · POGO' : ' · pogo (Alt)') : '';
-        status.textContent = `LEVEL${n} · ${game.lives()} lives · Parts ${game.parts()}/4 · Score ${game.score()} · Ammo ${game.ammo()}${pogo} — arrows move, Ctrl jumps, Alt pogo, Ctrl+Alt fires, Space status.`;
+        status.textContent = '';
       }
     }
     requestAnimationFrame(loop);
@@ -176,6 +160,14 @@ async function main() {
 
 // Load EGAHEAD + EGALATCH (tiles) and LEVEL01 from the Vite dev server's
 // local-game endpoint, hand the bytes to the core, and start the level.
+const FILE_PREFIX = 'keen1-file:';
+
+function toBase64(bytes) {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
 async function loadLevel(game) {
   const base = import.meta.env.BASE_URL;
   const listing = await fetch(`${base}__local_game/`);
@@ -185,14 +177,28 @@ async function loadLevel(game) {
   const names = await listing.json();
   const levels = Array.from({ length: 16 }, (_, i) => `LEVEL${String(i + 1).padStart(2, '0')}.CK1`);
   const wanted = ['EGAHEAD.CK1', 'EGALATCH.CK1', 'EGASPRIT.CK1', 'KEEN1.EXE', 'SOUNDS.CK1', 'LEVEL80.CK1', ...levels];
-  for (const want of wanted) {
+  const extra = ['LEVEL81.CK1', 'LEVEL90.CK1', 'STORYTXT.CK1', 'HELPTEXT.CK1', 'ENDTEXT.CK1', 'PREVIEWS.CK1',
+    'PREVIEW2.CK1', 'PREVIEW3.CK1', 'FINALE.CK1', 'SCORES.CK1',
+    ...Array.from({ length: 9 }, (_, i) => `SAVED${i + 1}.CK1`)];
+  const fetchFile = async (want, required) => {
+    // Files the game wrote earlier win over the originals.
+    const stored = localStorage.getItem(FILE_PREFIX + want);
+    if (stored) {
+      game.load_file(want, Uint8Array.from(atob(stored), (c) => c.charCodeAt(0)));
+      return;
+    }
     const actual = names.find((n) => n.toUpperCase() === want);
-    if (!actual) throw new Error(`missing ${want}`);
+    if (!actual) {
+      if (required) throw new Error(`missing ${want}`);
+      return;
+    }
     const res = await fetch(`${base}__local_game/${encodeURIComponent(actual)}`);
     if (!res.ok) throw new Error(`could not read ${actual}`);
     game.load_file(want, new Uint8Array(await res.arrayBuffer()));
-  }
-  game.title(); // show the title screen; Space starts. Throws if decoding fails.
+  };
+  for (const want of wanted) await fetchFile(want, true);
+  for (const want of extra) await fetchFile(want, false);
+  game.title(); // the intro and title screens. Throws if decoding fails.
 }
 
 async function startAudio(game) {

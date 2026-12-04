@@ -12,6 +12,8 @@
 //! level ([`world`]).
 
 pub mod formats;
+mod front;
+pub mod screens;
 pub mod ui;
 pub mod world;
 
@@ -20,6 +22,7 @@ use formats::{
     TileInfo,
 };
 use std::collections::HashMap;
+use screens::{ds, HighScores, Strings, TextDoc};
 use world::{Inventory, LevelResult, Rng, World};
 
 /// One EGA tile is 16x16 pixels.
@@ -65,18 +68,61 @@ pub mod input {
     pub const POGO: u32 = 1 << 7;
 }
 
+/// A typed key, for menus, prompts, name entry, hotkeys and cheats. The
+/// shells send these besides the input bitfield.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// A printable character (Space is `b' '`).
+    Char(u8),
+    Enter,
+    Escape,
+    Backspace,
+    PageUp,
+    PageDown,
+    F1,
+    F2,
+    F5,
+}
+
+impl Key {
+    /// Map a key name as browsers give it in `KeyboardEvent.key` ("a", " ",
+    /// "Enter", "Escape", "F1", ...). Letters are lower-cased.
+    pub fn from_name(name: &str) -> Option<Key> {
+        Some(match name {
+            "Enter" => Key::Enter,
+            "Escape" | "Esc" => Key::Escape,
+            "Backspace" => Key::Backspace,
+            "PageUp" => Key::PageUp,
+            "PageDown" => Key::PageDown,
+            "F1" => Key::F1,
+            "F2" => Key::F2,
+            "F5" => Key::F5,
+            _ => {
+                let mut chars = name.chars();
+                let c = chars.next()?;
+                if chars.next().is_some() || !c.is_ascii() || (c as u8) < 0x20 {
+                    return None;
+                }
+                Key::Char(c as u8)
+            }
+        })
+    }
+}
+
+/// A palette fade between two screens (`FUN_6d44` out, `FUN_6d00` in).
+enum Fade {
+    Out { frozen: Vec<u8>, vbls: u32, next: Box<Mode> },
+    In { vbls: u32 },
+}
+
 /// What the core is currently doing.
 enum Mode {
     /// No level loaded yet; draws the diagnostic test pattern.
     Boot,
-    /// The title screen; waits for the start button.
-    Title,
-    /// The main menu (New Game / Story / Help); Up/Down choose, Space selects.
-    Menu,
-    /// The story screen; any key returns to the menu.
-    Story,
-    /// The help/controls screen; any key returns to the menu.
-    Help,
+    /// The intro, attract loop, menu, text viewer, high scores and game over.
+    Front(front::Screen),
+    /// A prompt window over the screen it came from.
+    Popup(Box<front::Popup>),
     /// A level is loaded; renders the scrolling tile map.
     Playing,
     /// The status screen over the paused game; any key closes it.
@@ -96,78 +142,6 @@ enum Mode {
 
 /// The map teleporters (`DS:2896`): cell and whether it stands on ice.
 const TELEPORTERS: [(i32, i32, bool); 3] = [(28, 6, true), (36, 5, true), (62, 37, false)];
-
-/// Text shown by the game, read from KEEN1.EXE so that none of it lives in
-/// this repository.
-#[derive(Default)]
-struct ExeText {
-    /// Yorp-statue messages by level number.
-    statues: Vec<(u8, Vec<String>)>,
-    press_enter: String,
-    /// The ship window: the message, the closing line, "press a ", "key:".
-    ship: Vec<String>,
-}
-
-impl ExeText {
-    /// The statue lines follow the item points table (500, 100, 200, 1000,
-    /// 5000): seven messages of 7, 7, 7, 7, 4, 7 and 6 lines, then the
-    /// "press Enter" prompt. The ship's strings end just before the
-    /// keyboard/joystick words.
-    fn find(image: &[u8]) -> ExeText {
-        let cstr = |at: usize| -> (String, usize) {
-            let end = image[at..].iter().position(|&b| b == 0).map_or(image.len(), |e| at + e);
-            (String::from_utf8_lossy(&image[at..end]).into_owned(), end + 1)
-        };
-        let mut t = ExeText::default();
-        let points = [0xf4u8, 0x01, 0x64, 0x00, 0xc8, 0x00, 0xe8, 0x03, 0x88, 0x13];
-        if let Some(p) = image.windows(points.len()).position(|w| w == points) {
-            let mut at = p + points.len();
-            for (level, lines) in [(2u8, 7), (6, 7), (9, 7), (10, 7), (11, 4), (12, 7), (15, 6)] {
-                let mut msg = Vec::new();
-                for _ in 0..lines {
-                    let (line, next) = cstr(at);
-                    msg.push(line.trim_end_matches('\n').to_string());
-                    at = next;
-                }
-                t.statues.push((level, msg));
-            }
-            t.press_enter = cstr(at).0;
-        }
-        let tail = b"\0key:\0button:\0";
-        if let Some(k) = image.windows(tail.len()).position(|w| w == tail) {
-            // Walk back over the three strings before "key:".
-            let mut starts = vec![k + 1];
-            let mut at = k;
-            for _ in 0..3 {
-                let start = image[..at].iter().rposition(|&b| b == 0).map_or(0, |z| z + 1);
-                starts.push(start);
-                at = start.saturating_sub(1);
-            }
-            starts.reverse();
-            t.ship = starts.iter().map(|&s| cstr(s).0).collect();
-        }
-        t
-    }
-}
-
-/// The rows of the main menu, in display order.
-#[derive(Clone, Copy)]
-enum MenuItem {
-    NewGame,
-    Story,
-    Help,
-}
-
-impl MenuItem {
-    const ALL: [MenuItem; 3] = [MenuItem::NewGame, MenuItem::Story, MenuItem::Help];
-    fn label(self) -> &'static str {
-        match self {
-            MenuItem::NewGame => "NEW GAME",
-            MenuItem::Story => "STORY",
-            MenuItem::Help => "HELP",
-        }
-    }
-}
 
 /// The whole game state. Deterministic given its inputs.
 pub struct Game {
@@ -206,8 +180,31 @@ pub struct Game {
     hold_for_sound: bool,
     /// Tile animation: the first tile of each tile's animation group.
     anim_start: Vec<u16>,
-    /// Game text from the executable.
-    text: ExeText,
+    /// Strings from the executable's data segment.
+    strings: Strings,
+    /// Text files, reflowed when first shown.
+    docs: Vec<(front::Doc, TextDoc)>,
+    /// The high-score table (SCORES.CK1).
+    scores: HighScores,
+    /// LEVEL90, the backdrop of the title screens.
+    level90: Option<Level>,
+    /// A palette fade in progress.
+    fade: Option<Fade>,
+    /// Keys typed since the last tick, and the characters held (for cheats).
+    key_queue: Vec<Key>,
+    held: [bool; 128],
+    /// Files the game wrote (SCORES.CK1, SAVEDn.CK1) for the shell to keep.
+    writes: Vec<(String, Vec<u8>)>,
+    /// The player chose to quit to DOS.
+    quit: bool,
+    /// F2: PC-speaker sound on or off.
+    sound_on: bool,
+    /// G+O+D: no deaths, and no collision on the map.
+    god: bool,
+    /// The intro runs once per start.
+    intro_done: bool,
+    /// Vertical retraces (70 Hz) elapsed, for UI timing, in host ticks * 70.
+    vbl_acc: u32,
     /// Tics spent in the current modal window.
     modal_tics: u32,
     /// Remaining lives, and whether the game is over (0 lives).
@@ -223,8 +220,6 @@ pub struct Game {
     camera_x: i32,
     camera_y: i32,
     mode: Mode,
-    /// Highlighted row on the main menu (0..=2).
-    menu_index: usize,
     /// Score at which the next extra life is awarded.
     next_extra: u32,
     /// Keen's map position and the map camera (units), kept while he is in a level.
@@ -269,7 +264,19 @@ impl Game {
             latch: 0,
             hold_for_sound: false,
             anim_start: Vec::new(),
-            text: ExeText::default(),
+            strings: Strings::default(),
+            docs: Vec::new(),
+            scores: HighScores::default(),
+            level90: None,
+            fade: None,
+            key_queue: Vec::new(),
+            held: [false; 128],
+            writes: Vec::new(),
+            quit: false,
+            sound_on: true,
+            god: false,
+            intro_done: false,
+            vbl_acc: 0,
             modal_tics: 0,
             lives: START_LIVES,
             game_over: false,
@@ -281,7 +288,6 @@ impl Game {
             camera_x: 0,
             camera_y: 0,
             mode: Mode::Boot,
-            menu_index: 0, // default highlight on NEW GAME
             next_extra: EXTRA_LIFE_EVERY,
             map_return: None,
             status_ticks: 0,
@@ -325,7 +331,12 @@ impl Game {
             .ok_or("Could not locate tile info in KEEN1.EXE")?;
         self.rng = Rng::from_image(&exe.image);
         self.anim_start = anim_groups(&tileinfo);
-        self.text = ExeText::find(&exe.image);
+        self.strings = Strings::find(&exe.image);
+        self.scores = self
+            .file("SCORES.CK1")
+            .ok()
+            .and_then(HighScores::parse)
+            .unwrap_or_else(|| HighScores::default_table(&self.strings));
 
         // Sound effects are optional: without SOUNDS.CK1 the game is silent.
         let sounds = self
@@ -346,7 +357,9 @@ impl Game {
     /// startup; pressing Space from the title calls [`begin`].
     pub fn title(&mut self) -> Result<(), String> {
         self.decode_assets()?;
-        self.mode = Mode::Title;
+        self.quit = false;
+        self.fade = None;
+        self.start_front();
         Ok(())
     }
 
@@ -377,7 +390,8 @@ impl Game {
         mark_done_levels(&mut level, &self.levels_done);
         let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
         // Keen stays where he entered the last level from, and so does the camera.
-        let world = World::new_map(&level, graphics, self.tics, self.map_return);
+        let mut world = World::new_map(&level, graphics, self.tics, self.map_return);
+        world.god = self.god;
         self.level = Some(level);
         self.world = Some(world);
         self.on_map = true;
@@ -399,7 +413,8 @@ impl Game {
                 self.map_return = Some((k.x, k.y, w.scroll_x, w.scroll_y));
             }
         }
-        let world = World::new_level(&level, graphics, n, keen_prev, self.tics);
+        let mut world = World::new_level(&level, graphics, n, keen_prev, self.tics);
+        world.god = self.god;
         self.level = Some(level);
         self.world = Some(world);
         self.on_map = false;
@@ -434,6 +449,7 @@ impl Game {
         if self.inv.parts.iter().all(|&p| p) {
             self.won = true;
             self.exit_reached = true;
+            self.start_finale();
         }
     }
 
@@ -455,7 +471,7 @@ impl Game {
         self.inv.keys = [false; 4];
         self.lives -= 1;
         if self.lives < 0 {
-            self.game_over = true;
+            self.end_game();
             return;
         }
         if self.open_map().is_ok() {
@@ -498,45 +514,68 @@ impl Game {
         let new_tics = self.pit_acc / TIC_PERIOD_AT_60HZ;
         self.pit_acc %= TIC_PERIOD_AT_60HZ;
         self.tics = self.tics.wrapping_add(new_tics);
+        self.vbl_acc += 70;
+        let new_vbls = self.vbl_acc / 60;
+        self.vbl_acc %= 60;
+        let keys = std::mem::take(&mut self.key_queue);
+        if let Some(fade) = self.fade.take() {
+            self.fade_tick(fade, input, new_tics, new_vbls);
+            return;
+        }
+        self.mode_tick(input, prev, new_tics, new_vbls, &keys);
+    }
+
+    /// Run a fade: out from the frozen last frame, then in over the next
+    /// screen, which keeps running underneath.
+    fn fade_tick(&mut self, fade: Fade, input: u32, tics: u32, vbls: u32) {
+        match fade {
+            Fade::Out { frozen, vbls: v, next } => {
+                let v = v + vbls;
+                self.framebuffer.copy_from_slice(&frozen);
+                let level = match v {
+                    0..=1 => 3,
+                    2..=9 => 2,
+                    10..=17 => 1,
+                    _ => 0,
+                };
+                screens::fade(&mut self.framebuffer[..], level);
+                if v >= 26 {
+                    self.mode = *next;
+                    self.fade = Some(Fade::In { vbls: 0 });
+                } else {
+                    self.fade = Some(Fade::Out { frozen, vbls: v, next });
+                }
+            }
+            Fade::In { vbls: v } => {
+                let v = v + vbls;
+                self.mode_tick(input, input, tics, vbls, &[]);
+                screens::fade(&mut self.framebuffer[..], match v {
+                    0..=1 => 0,
+                    2..=9 => 1,
+                    _ => 3,
+                });
+                if v < 10 && self.fade.is_none() {
+                    self.fade = Some(Fade::In { vbls: v });
+                }
+            }
+        }
+    }
+
+    /// Fade the current frame out, then switch to `next` and fade it in.
+    fn fade_to(&mut self, next: Mode) {
+        self.fade = Some(Fade::Out { frozen: self.snapshot(), vbls: 0, next: Box::new(next) });
+    }
+
+    fn mode_tick(&mut self, input: u32, prev: u32, new_tics: u32, new_vbls: u32, keys: &[Key]) {
         match self.mode {
             Mode::Boot => self.draw_test_pattern(),
-            Mode::Title => {
-                self.draw_title();
-                // Space/Jump advances to the main menu.
-                if input & !prev & (input::JUMP | input::FIRE | input::STATUS) != 0 {
-                    self.mode = Mode::Menu;
-                }
+            Mode::Front(_) => {
+                let Mode::Front(screen) = std::mem::replace(&mut self.mode, Mode::Boot) else { unreachable!() };
+                self.front_tick(screen, input, prev, new_tics, new_vbls, keys);
             }
-            Mode::Menu => {
-                let rising = |bit: u32| (input & bit != 0) && (prev & bit == 0);
-                let n = MenuItem::ALL.len();
-                if rising(input::UP) {
-                    self.menu_index = (self.menu_index + n - 1) % n;
-                }
-                if rising(input::DOWN) {
-                    self.menu_index = (self.menu_index + 1) % n;
-                }
-                if rising(input::JUMP) || rising(input::FIRE) || rising(input::STATUS) {
-                    match MenuItem::ALL[self.menu_index] {
-                        MenuItem::NewGame => {
-                            let _ = self.begin();
-                        }
-                        MenuItem::Story => self.mode = Mode::Story,
-                        MenuItem::Help => self.mode = Mode::Help,
-                    }
-                } else {
-                    self.draw_menu();
-                }
-            }
-            Mode::Story | Mode::Help => {
-                let rising = |bit: u32| (input & bit != 0) && (prev & bit == 0);
-                if rising(input::JUMP) || rising(input::FIRE) || rising(input::STATUS) {
-                    self.mode = Mode::Menu;
-                } else if matches!(self.mode, Mode::Story) {
-                    self.draw_story();
-                } else {
-                    self.draw_help();
-                }
+            Mode::Popup(_) => {
+                let Mode::Popup(p) = std::mem::replace(&mut self.mode, Mode::Boot) else { unreachable!() };
+                self.popup_tick(p, input, prev, new_vbls, keys);
             }
             Mode::Status => {
                 self.status_ticks += 1;
@@ -583,7 +622,11 @@ impl Game {
                 self.render_level();
             }
             Mode::Playing => {
-                if (input & input::STATUS != 0) && (prev & input::STATUS == 0) && !self.game_over {
+                if !self.game_over && self.hotkeys(keys) {
+                    return;
+                }
+                let god_keys = self.held[b'g' as usize] && self.held[b'o' as usize] && self.held[b'd' as usize];
+                if (input & input::STATUS != 0) && (prev & input::STATUS == 0) && !self.game_over && !god_keys {
                     self.status_ticks = 0;
                     self.mode = Mode::Status;
                     self.render_level();
@@ -604,6 +647,57 @@ impl Game {
                 self.render_level();
             }
         }
+    }
+
+    /// Hotkeys and cheats on the map and in levels (`FUN_0c6e`, `FUN_1210`).
+    /// Returns true if one opened a window.
+    fn hotkeys(&mut self, keys: &[Key]) -> bool {
+        let shift = self.camera_x.rem_euclid(16);
+        let held = |c: u8| self.held[c as usize];
+        if keys.contains(&Key::F1) {
+            self.render_level();
+            self.open_help(Mode::Playing);
+            return true;
+        }
+        if keys.contains(&Key::F2) {
+            self.render_level();
+            self.open_popup(front::Prompt::Sound, &[ds::SOUND_YN], 13, 1, shift, Mode::Playing);
+            return true;
+        }
+        if keys.contains(&Key::Escape) {
+            self.render_level();
+            self.open_popup(front::Prompt::QuitDosOrTitle, &[ds::QUIT_DOS_OR, ds::QUIT_TITLE], 20, 2, shift, Mode::Playing);
+            return true;
+        }
+        if keys.contains(&Key::F5) {
+            self.render_level();
+            if self.on_map {
+                self.open_popup(front::Prompt::SaveWhich, &ds::SAVE_WHICH, 20, 3, shift, Mode::Playing);
+            } else {
+                self.open_popup(front::Prompt::Message, &ds::SAVE_ONLY_MAP, 22, 3, shift, Mode::Playing);
+            }
+            return true;
+        }
+        let pressed_now = |c: u8| keys.contains(&Key::Char(c));
+        if held(b'c') && held(b't') && held(b' ') && (pressed_now(b'c') || pressed_now(b't') || pressed_now(b' ')) {
+            self.inv.pogo = true;
+            self.inv.keys = [true; 4];
+            self.inv.ammo = 100;
+            self.render_level();
+            self.open_popup(front::Prompt::Cheat, &ds::CHEAT, 26, 4, shift, Mode::Playing);
+            return true;
+        }
+        if held(b'g') && held(b'o') && held(b'd') && (pressed_now(b'g') || pressed_now(b'o') || pressed_now(b'd')) {
+            self.god = !self.god;
+            if let Some(w) = self.world.as_mut() {
+                w.god = self.god;
+            }
+            self.render_level();
+            let msg = if self.god { ds::GOD_ON } else { ds::GOD_OFF };
+            self.open_popup(front::Prompt::Message, &[msg], 20, 1, shift, Mode::Playing);
+            return true;
+        }
+        false
     }
 
     /// Run one game frame and apply its events to score, sound and flow.
@@ -676,6 +770,9 @@ impl Game {
 
     /// Start a named PC-speaker effect, unless a higher-priority one is playing.
     fn play_sound(&mut self, name: &str) {
+        if !self.sound_on {
+            return;
+        }
         if let Some(idx) = self.sounds.iter().position(|s| s.name == name) {
             let priority = self.sounds[idx].priority;
             if self.active_sound.is_none() || priority >= self.active_priority {
@@ -691,43 +788,12 @@ impl Game {
     /// sprites (sliding doors, the exit door).
     fn render_level(&mut self) {
         let clock = self.world.as_ref().map_or(self.tics, |w| w.tic);
-        // FUN_12f2/b4f2: every animated tile runs the same 4-step clock,
-        // one step per 16 tics, each at its own phase inside its group.
-        let frame = ((clock >> 4) & 3) as usize;
         let Game { graphics, level, world, framebuffer, camera_x, camera_y, tileinfo, anim_start, .. } = self;
         let (Some(graphics), Some(level)) = (graphics.as_ref(), level.as_ref()) else { return };
         let fb = &mut framebuffer[..];
-        fb.fill(0);
-        let animate = |tile: usize| -> usize {
-            let start = anim_start.get(tile).copied().unwrap_or(tile as u16) as usize;
-            let n = tileinfo.get(start).map_or(1, |t| t.frames.max(1) as usize);
-            if n < 2 {
-                return tile;
-            }
-            start + (tile - start + frame) % n
-        };
         let (cam_x, cam_y) = (*camera_x, *camera_y);
-        let width = level.width as i32;
-        let height = level.height as i32;
-        for sy in 0..HEIGHT {
-            let world_y = cam_y + sy as i32;
-            let cell_y = world_y.div_euclid(TILE as i32);
-            if cell_y < 0 || cell_y >= height {
-                continue;
-            }
-            let py = world_y.rem_euclid(TILE as i32) as usize;
-            for sx in 0..WIDTH {
-                let world_x = cam_x + sx as i32;
-                let cell_x = world_x.div_euclid(TILE as i32);
-                if cell_x < 0 || cell_x >= width {
-                    continue;
-                }
-                let index = animate(level.tiles[(cell_y * width + cell_x) as usize] as usize);
-                let Some(tile) = graphics.tiles.get(index) else { continue };
-                let px = world_x.rem_euclid(TILE as i32) as usize;
-                fb[sy * WIDTH + sx] = tile[py * TILE + px];
-            }
-        }
+        let tiles = Tiles { graphics, info: tileinfo, anim_start, frame: ((clock >> 4) & 3) as usize };
+        tiles.draw_level(fb, level, cam_x, cam_y);
         let Some(world) = world.as_ref() else { return };
         for (sprite, x, y) in world.draw_list() {
             if let Some(s) = graphics.sprites.get(sprite as usize) {
@@ -735,15 +801,7 @@ impl Game {
             }
         }
         for &(tile, x, y) in world.overlays() {
-            let Some(t) = graphics.tiles.get(animate(tile as usize)) else { continue };
-            for ty in 0..TILE as i32 {
-                for tx in 0..TILE as i32 {
-                    let (px, py) = (x - cam_x + tx, y - cam_y + ty);
-                    if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
-                        fb[py as usize * WIDTH + px as usize] = t[(ty * TILE as i32 + tx) as usize];
-                    }
-                }
-            }
+            tiles.draw_tile(fb, tile as usize, x - cam_x, y - cam_y);
         }
     }
 
@@ -770,12 +828,12 @@ impl Game {
 
     /// Whether the title screen is showing.
     pub fn on_title(&self) -> bool {
-        matches!(self.mode, Mode::Title)
+        matches!(self.mode, Mode::Front(front::Screen::Intro { .. } | front::Screen::Attract { .. }))
     }
 
     /// Whether the main menu (New Game / Story / Help) is showing.
     pub fn on_menu(&self) -> bool {
-        matches!(self.mode, Mode::Menu)
+        matches!(self.mode, Mode::Front(front::Screen::Menu(_)))
     }
 
     /// Whether the status screen is showing.
@@ -789,13 +847,44 @@ impl Game {
     }
 
     /// Whether the story screen is showing.
-    pub fn on_story(&self) -> bool {
-        matches!(self.mode, Mode::Story)
+    pub fn on_viewer(&self) -> bool {
+        matches!(self.mode, Mode::Front(front::Screen::Viewer { .. }))
+    }
+
+    /// A key went down (the shells also keep sending the input bitfield).
+    pub fn key_down(&mut self, key: Key) {
+        if let Key::Char(c) = key {
+            self.held[(c.to_ascii_lowercase() & 0x7f) as usize] = true;
+        }
+        self.key_queue.push(key);
+    }
+
+    /// A key went up.
+    pub fn key_up(&mut self, key: Key) {
+        if let Key::Char(c) = key {
+            self.held[(c.to_ascii_lowercase() & 0x7f) as usize] = false;
+        }
+    }
+
+    /// Files written since the last call (SCORES.CK1, SAVEDn.CK1), for the
+    /// shell to store. The core keeps its own copy too.
+    pub fn take_writes(&mut self) -> Vec<(String, Vec<u8>)> {
+        std::mem::take(&mut self.writes)
+    }
+
+    fn write_file(&mut self, name: &str, bytes: Vec<u8>) {
+        self.files.insert(name.to_string(), bytes.clone());
+        self.writes.push((name.to_string(), bytes));
+    }
+
+    /// The player chose to quit to DOS (the shell may close).
+    pub fn quit_requested(&self) -> bool {
+        self.quit
     }
 
     /// Whether the help screen is showing.
     pub fn on_help(&self) -> bool {
-        matches!(self.mode, Mode::Help)
+        matches!(self.mode, Mode::Front(front::Screen::Viewer { doc: front::Doc::Help, .. }))
     }
 
     /// The level currently being played (1..=16), or 0 on the map.
@@ -986,8 +1075,6 @@ impl Game {
                     }
                 }
             }
-            // Silence on every non-playing screen.
-            Mode::Title | Mode::Menu | Mode::Story | Mode::Help => out.fill(0.0),
             _ => self.fill_sfx(out, sample_rate),
         }
     }
@@ -1040,17 +1127,18 @@ impl Game {
         let step = self.status_ticks as usize;
         let (score, next, lives, parts) = (self.score, self.next_extra, self.lives, self.inv.parts);
         let (pogo, keys, ammo) = (self.inv.pogo, self.inv.keys, self.ammo());
+        let rows: Vec<String> = ds::STATUS_ROWS.iter().map(|&o| self.strings.get(o).trim_end_matches('\n').to_string()).collect();
         let Some(mut c) = self.canvas() else { return };
         if !c.zoom_frame(28, 13, step) {
             return;
         }
         let g = c.g;
         let grey = 0xa0;
-        c.text(10, 6, "    SCORE     EXTRA KEEN AT ", true);
+        c.text(10, 6, &rows[0], true);
         c.number_right(19, 7, score as i64);
         c.glyph(22, 7, grey);
         c.number_right(35, 7, next as i64);
-        c.text(10, 8, "    KEENS       SHIP PARTS  ", true);
+        c.text(10, 8, &rows[1], true);
         for row in 9..=11 {
             c.glyph(24, row, grey);
         }
@@ -1063,7 +1151,7 @@ impl Game {
             let tile = if *have { 0x1c0 } else { 0x141 } + i;
             c.tile(26 + 3 * i as i32, 76, tile);
         }
-        c.text(10, 12, " RAYGUN   POGO    KEYCARDS  ", true);
+        c.text(10, 12, &rows[2], true);
         for row in 13..=15 {
             c.glyph(18, row, grey);
             c.glyph(25, row, grey);
@@ -1078,12 +1166,12 @@ impl Game {
                 c.tile(*col, *y, 0x1a8 + k);
             }
         }
-        c.text(10, 16, " CHARGE  ", true);
+        c.text(10, 16, &rows[3], true);
         c.glyph(25, 16, grey);
         c.number_right(13 + ammo.to_string().len() as i32 - 1, 17, ammo as i64);
         c.glyph(18, 17, grey);
         c.glyph(25, 17, grey);
-        c.text(10, 18, "     PLEASE PRESS A KEY     ", true);
+        c.text(10, 18, &rows[4], true);
     }
 
     /// Advance a teleporter sequence; each animation frame lasts one game
@@ -1125,8 +1213,12 @@ impl Game {
     /// A Yorp statue's message window: 21x10 interior, lines from column 14.
     fn draw_statue(&mut self) {
         let level = self.current_level;
-        let lines = self.text.statues.iter().find(|(l, _)| *l == level).map(|(_, m)| m.clone()).unwrap_or_default();
-        let prompt = self.text.press_enter.clone();
+        let lines: Vec<String> = ds::STATUES
+            .iter()
+            .find(|(l, _, _)| *l == level)
+            .map(|&(_, off, n)| self.strings.run(off, n).iter().map(|l| l.trim_end_matches('\n').to_string()).collect())
+            .unwrap_or_default();
+        let prompt = self.strings.get(ds::PRESS_ENTER);
         let Some(mut c) = self.canvas() else { return };
         c.centred_frame(21, 10);
         for (i, line) in lines.iter().enumerate() {
@@ -1140,7 +1232,7 @@ impl Game {
     fn draw_ship(&mut self) -> bool {
         let tics = self.modal_tics as usize;
         let parts = self.inv.parts;
-        let text = self.text.ship.clone();
+        let text: Vec<String> = ds::SHIP.iter().map(|&o| self.strings.get(o)).collect();
         let Some(mut c) = self.canvas() else { return false };
         if !c.zoom_frame(20, 8, tics) {
             return false;
@@ -1171,130 +1263,18 @@ impl Game {
     /// The "Keens Left" window (`FUN_8fbc`): one little map Keen per life.
     fn draw_keens_left(&mut self, timer: u32) {
         let lives = self.lives;
+        let label = self.strings.get(ds::KEENS_LEFT);
         let Some(mut c) = self.canvas() else { return };
         if !c.zoom_frame(16, 4, timer as usize) {
             return;
         }
-        c.text(16, 10, "   Keens Left", false);
+        c.text(16, 10, &label, false);
         let g = c.g;
         if let Some(keen) = g.sprites.iter().find(|s| s.name == "MAPKEEND1") {
             for i in 0..lives.clamp(0, 6) {
                 c.sprite(keen, 17 + 2 * i, 91);
             }
         }
-    }
-
-    fn draw_title(&mut self) {
-        // Blue background.
-        for b in self.framebuffer.iter_mut() {
-            *b = 1;
-        }
-        let Some(graphics) = self.graphics.as_ref() else { return };
-        let fonts = &graphics.fonts;
-        let fb: &mut [u8] = &mut self.framebuffer[..];
-        let centered = |text: &str, scale: i32| (WIDTH as i32 - text.len() as i32 * 8 * scale) / 2;
-
-        let title = "COMMANDER KEEN";
-        draw_text(fb, fonts, centered(title, 2), 36, title, 2, Some(15));
-        let sub = "MAROONED ON MARS";
-        draw_text(fb, fonts, centered(sub, 1), 64, sub, 1, Some(14));
-        let start = "PRESS SPACE TO START";
-        draw_text(fb, fonts, centered(start, 1), 112, start, 1, Some(15));
-        let keys = "ARROWS MOVE   SPACE JUMP   CTRL FIRE";
-        draw_text(fb, fonts, centered(keys, 1), 140, keys, 1, Some(7));
-    }
-
-    /// A vertical list of highlighted options with a '>' pointer (the main menu).
-    fn draw_option_screen(&mut self, header: &str, labels: &[&'static str], index: usize, hint: &str) {
-        for b in self.framebuffer.iter_mut() {
-            *b = 1; // blue background, like the title
-        }
-        let Some(graphics) = self.graphics.as_ref() else { return };
-        let fonts = &graphics.fonts;
-        let fb: &mut [u8] = &mut self.framebuffer[..];
-        let centered = |text: &str, scale: i32| (WIDTH as i32 - text.len() as i32 * 8 * scale) / 2;
-
-        let title = "COMMANDER KEEN";
-        draw_text(fb, fonts, centered(title, 2), 24, title, 2, Some(15));
-        draw_text(fb, fonts, centered(header, 1), 64, header, 1, Some(14));
-
-        for (i, label) in labels.iter().enumerate() {
-            let y = 92 + i as i32 * 16;
-            let x = centered(label, 1);
-            let selected = i == index;
-            draw_text(fb, fonts, x, y, label, 1, Some(if selected { 15 } else { 7 }));
-            if selected {
-                draw_text(fb, fonts, x - 16, y, ">", 1, Some(14));
-            }
-        }
-
-        draw_text(fb, fonts, centered(hint, 1), 164, hint, 1, Some(7));
-    }
-
-    fn draw_menu(&mut self) {
-        let labels: Vec<&'static str> = MenuItem::ALL.iter().map(|m| m.label()).collect();
-        self.draw_option_screen("MAROONED ON MARS", &labels, self.menu_index, "UP DOWN CHOOSE   SPACE SELECT");
-    }
-
-    /// Render a full-screen page of centred text lines over the blue backdrop.
-    fn draw_page(&mut self, header: &str, lines: &[&str]) {
-        for b in self.framebuffer.iter_mut() {
-            *b = 1;
-        }
-        let Some(graphics) = self.graphics.as_ref() else { return };
-        let fonts = &graphics.fonts;
-        let fb: &mut [u8] = &mut self.framebuffer[..];
-        let centered = |text: &str| (WIDTH as i32 - text.len() as i32 * 8) / 2;
-
-        draw_text(fb, fonts, centered(header), 12, header, 1, Some(15));
-        let mut y = 34;
-        for line in lines {
-            draw_text(fb, fonts, centered(line), y, line, 1, Some(14));
-            y += 11;
-        }
-        let back = "PRESS SPACE TO RETURN";
-        draw_text(fb, fonts, centered(back), 190, back, 1, Some(7));
-    }
-
-    fn draw_story(&mut self) {
-        self.draw_page(
-            "THE STORY",
-            &[
-                "BILLY BLAZE, EIGHT-YEAR-OLD",
-                "GENIUS, BUILDS A STARSHIP FROM",
-                "SOUP CANS AND RUBBER CEMENT,",
-                "DONS HIS FOOTBALL HELMET, AND",
-                "BECOMES COMMANDER KEEN -",
-                "DEFENDER OF THE EARTH.",
-                "",
-                "WHILE KEEN EXPLORES MARS, THE",
-                "VORTICONS STEAL FOUR PARTS OF",
-                "HIS SHIP AND HIDE THEM IN THEIR",
-                "CITIES. GET ALL FOUR BACK TO",
-                "FLY HOME - BEFORE THE SITTER",
-                "WAKES UP!",
-            ],
-        );
-    }
-
-    fn draw_help(&mut self) {
-        self.draw_page(
-            "HOW TO PLAY",
-            &[
-                "ARROWS    WALK",
-                "CTRL      JUMP",
-                "ALT       POGO - ONCE FOUND",
-                "CTRL+ALT  FIRE RAYGUN",
-                "SPACE     STATUS",
-                "",
-                "COLLECT ALL FOUR SHIP PARTS.",
-                "GRAB KEYCARDS TO OPEN DOORS.",
-                "STUN OR DODGE THE MARTIANS -",
-                "THE ROBOTS CANNOT BE HURT.",
-                "ON THE MAP, PRESS CTRL TO ENTER",
-                "A CITY.",
-            ],
-        );
     }
 
     fn draw_test_pattern(&mut self) {
@@ -1335,41 +1315,71 @@ impl Game {
     }
 }
 
-/// Composite a masked sprite onto the framebuffer at screen pixel (x, y).
-/// Draw `text` with the Keen font at (`x`, `y`), scaled by `scale`. Glyph index
-/// 0 is transparent; `color` overrides the glyph colour when given.
-fn draw_text(fb: &mut [u8], fonts: &[Vec<u8>], x: i32, y: i32, text: &str, scale: i32, color: Option<u8>) {
-    let mut cx = x;
-    for ch in text.bytes() {
-        if let Some(glyph) = fonts.get(ch as usize) {
-            for gy in 0..8usize {
-                for gx in 0..8usize {
-                    let px = glyph.get(gy * 8 + gx).copied().unwrap_or(0);
-                    if px == 0 {
-                        continue;
-                    }
-                    let c = color.unwrap_or(px);
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let ox = cx + gx as i32 * scale + sx;
-                            let oy = y + gy as i32 * scale + sy;
-                            if ox >= 0 && oy >= 0 && (ox as usize) < WIDTH && (oy as usize) < HEIGHT {
-                                fb[oy as usize * WIDTH + ox as usize] = c;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cx += 8 * scale;
-    }
-}
-
 /// Stamp the done marker over every finished level's entrance on the world
 /// map and remove the entrance (KEEN1.EXE `FUN_8110` + the loop in `FUN_7cb6`).
 /// An entrance is the first cell of its code (low 15 bits) in row-major order;
 /// if the cell to its right has the same code it is a 2x2 building, which
 /// also clears that level's gate cells (bit 15 set).
+/// Everything needed to draw animated tiles.
+pub(crate) struct Tiles<'a> {
+    graphics: &'a Graphics,
+    info: &'a [TileInfo],
+    anim_start: &'a [u16],
+    /// The global animation step, `(tics >> 4) & 3` (FUN_12f2/b4f2): every
+    /// animated tile runs the same 4-step clock at its own phase in its group.
+    frame: usize,
+}
+
+impl Tiles<'_> {
+    fn animate(&self, tile: usize) -> usize {
+        let start = self.anim_start.get(tile).copied().unwrap_or(tile as u16) as usize;
+        let n = self.info.get(start).map_or(1, |t| t.frames.max(1) as usize);
+        if n < 2 {
+            return tile;
+        }
+        start + (tile - start + self.frame) % n
+    }
+
+    /// Fill the screen with the level's tiles seen from camera (px); black
+    /// outside the level.
+    fn draw_level(&self, fb: &mut [u8], level: &Level, cam_x: i32, cam_y: i32) {
+        let (w, h) = (level.width as i32, level.height as i32);
+        for sy in 0..HEIGHT {
+            let wy = cam_y + sy as i32;
+            let cy = wy.div_euclid(TILE as i32);
+            let row = &mut fb[sy * WIDTH..(sy + 1) * WIDTH];
+            if cy < 0 || cy >= h {
+                row.fill(0);
+                continue;
+            }
+            let py = wy.rem_euclid(TILE as i32) as usize;
+            for (sx, px) in row.iter_mut().enumerate() {
+                let wx = cam_x + sx as i32;
+                let cx = wx.div_euclid(TILE as i32);
+                *px = if cx < 0 || cx >= w {
+                    0
+                } else {
+                    let index = self.animate(level.tiles[(cy * w + cx) as usize] as usize);
+                    self.graphics.tiles.get(index).map_or(0, |t| t[py * TILE + wx.rem_euclid(TILE as i32) as usize])
+                };
+            }
+        }
+    }
+
+    /// Draw one (animated) tile opaquely at screen position (x, y).
+    fn draw_tile(&self, fb: &mut [u8], tile: usize, x: i32, y: i32) {
+        let Some(t) = self.graphics.tiles.get(self.animate(tile)) else { return };
+        for ty in 0..TILE as i32 {
+            for tx in 0..TILE as i32 {
+                let (px, py) = (x + tx, y + ty);
+                if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
+                    fb[py as usize * WIDTH + px as usize] = t[(ty * TILE as i32 + tx) as usize];
+                }
+            }
+        }
+    }
+}
+
 /// `FUN_12f2`: walk the tiles in order; a tile with `frames = n` starts a
 /// group of n tiles. Returns each tile's group start.
 fn anim_groups(info: &[TileInfo]) -> Vec<u16> {
@@ -1420,6 +1430,7 @@ fn mark_done_levels(map: &mut Level, done: &[bool; 17]) {
     }
 }
 
+/// Composite a masked sprite onto the framebuffer at screen pixel (x, y).
 pub(crate) fn blit_sprite(fb: &mut [u8], sprite: &formats::Sprite, x: i32, y: i32) {
     for row in 0..sprite.height as i32 {
         let dy = y + row;
@@ -1497,9 +1508,10 @@ mod tests {
             game.load_file(name, &game_file(name).unwrap());
         }
         game.title().expect("title");
-        game.tick(input::JUMP); // title -> menu
-        game.tick(0);
-        game.tick(input::JUMP); // NEW GAME starts straight away: no difficulty select
+        game.tick(input::JUMP); // a key skips the intro to the menu
+        (0..60).for_each(|_| game.tick(0));
+        assert!(game.on_menu());
+        game.tick(input::STATUS); // NEW GAME starts straight away: no difficulty select
         assert!(game.on_map());
         assert!(game.on_keens_left(), "the Keens Left window opens over the map");
         assert_eq!((game.lives(), game.ammo(), game.score()), (4, 0, 0));
@@ -1589,39 +1601,38 @@ mod tests {
     }
 
     #[test]
-    fn story_and_help_screens_open_and_return() {
+    fn front_end_runs_intro_menu_and_viewers() {
         if game_file("KEEN1.EXE").is_none() {
-            eprintln!("skipping: game/ not present");
             return;
         }
         let mut game = Game::new();
-        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL01.CK1"] {
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "LEVEL90.CK1", "STORYTXT.CK1", "HELPTEXT.CK1"] {
             game.load_file(name, &game_file(name).unwrap());
         }
+        let run = |g: &mut Game, bits: u32, n: usize| (0..n).for_each(|_| g.tick(bits));
         game.title().expect("title");
-        game.tick(input::JUMP); // -> main menu (NEW GAME)
+        assert!(game.on_title(), "the intro runs first");
+        run(&mut game, 0, 30);
+        game.tick(input::JUMP); // a key skips to the menu
+        run(&mut game, 0, 60);
         assert!(game.on_menu());
-
-        // Down to STORY, select it, then return with Space.
+        // Story is the third item.
+        for _ in 0..2 {
+            game.tick(input::DOWN);
+            run(&mut game, 0, 20);
+        }
+        game.tick(input::STATUS);
+        run(&mut game, 0, 60);
+        assert!(game.on_viewer(), "Story opens the text viewer");
+        game.key_down(Key::Escape);
+        run(&mut game, 0, 60);
+        assert!(game.on_menu(), "Esc returns to the menu");
+        game.key_down(Key::F1);
         game.tick(0);
-        game.tick(input::DOWN);
-        game.tick(0);
-        game.tick(input::JUMP);
-        assert!(game.on_story(), "STORY opens the story screen");
-        assert!(game.framebuffer().iter().any(|&i| i != 0 && i != 1), "story text is drawn");
-        game.tick(0);
-        game.tick(input::JUMP);
-        assert!(game.on_menu(), "Space returns from the story to the menu");
-
-        // From STORY (still highlighted), one Down reaches HELP; select it.
-        game.tick(0);
-        game.tick(input::DOWN);
-        game.tick(0);
-        game.tick(input::JUMP);
-        assert!(game.on_help(), "HELP opens the help screen");
-        game.tick(0);
-        game.tick(input::FIRE);
-        assert!(game.on_menu(), "a key returns from help to the menu");
+        assert!(game.on_help(), "F1 opens the help text");
+        game.key_down(Key::Escape);
+        run(&mut game, 0, 20);
+        assert!(game.on_menu());
     }
 
     fn map_game() -> Option<Game> {
@@ -1673,15 +1684,16 @@ mod tests {
     #[test]
     fn game_text_is_read_from_the_executable() {
         let Some(exe) = game_file("KEEN1.EXE") else { return };
-        let t = ExeText::find(&formats::unpack_pklite(&exe).unwrap().image);
-        let levels: Vec<u8> = t.statues.iter().map(|(l, _)| *l).collect();
-        assert_eq!(levels, [2, 6, 9, 10, 11, 12, 15]);
+        let t = Strings::find(&formats::unpack_pklite(&exe).unwrap().image);
         // Statue lines are padded to 20 characters (one original line has 21).
-        assert!(t.statues.iter().all(|(_, m)| m.iter().all(|l| (20..=21).contains(&l.len()))));
-        assert_eq!(t.press_enter.len(), 12);
-        assert_eq!(t.ship.len(), 4);
-        assert_eq!(t.ship[0].matches('\n').count(), 6, "message, 5 blank rows");
-        assert_eq!(t.ship[3], "key:");
+        for (_, off, n) in ds::STATUES {
+            assert!(t.run(off, n).iter().all(|l| (20..=21).contains(&l.trim_end_matches('\n').len())));
+        }
+        assert_eq!(t.get(ds::PRESS_ENTER).len(), 12);
+        assert_eq!(t.get(ds::SHIP[0]).matches('\n').count(), 6, "message, 5 blank rows");
+        assert_eq!(t.get(ds::SHIP[3]).len(), 4);
+        assert_eq!(t.run(ds::MENU[0], 7).len(), 7);
+        assert!(t.run(ds::MENU[0], 7).iter().all(|l| l.starts_with("   ")), "menu items are indented");
     }
 
     #[test]

@@ -51,20 +51,27 @@ impl Canvas<'_> {
     /// Print a string from text cell (`col`, `row`). `'\n'` starts the next row
     /// at `col`. With `red`, glyphs are offset by 0x80: the font's red-on-grey half.
     pub fn text(&mut self, col: i32, row: i32, s: &str, red: bool) {
+        self.print(col, col, row, s.as_bytes(), red);
+    }
+
+    /// `FUN_637b`/`FUN_a360`: print bytes from cell (`col`, `row`) with left
+    /// margin `margin`; returns the cursor after the last character.
+    pub fn print(&mut self, margin: i32, col: i32, row: i32, s: &[u8], red: bool) -> (i32, i32) {
         let (mut c, mut r) = (col, row);
-        for b in s.bytes() {
+        for &b in s {
             match b {
                 b'\n' => {
-                    c = col;
+                    c = margin;
                     r += 1;
                 }
-                b'\r' => c = col,
+                b'\r' => c = margin,
                 _ => {
                     self.glyph(c, r, if red { b.wrapping_add(0x80) } else { b });
                     c += 1;
                 }
             }
         }
+        (c, r)
     }
 
     /// Print a number so that its last digit lands in column `end_col`.
@@ -119,6 +126,18 @@ impl Canvas<'_> {
         for ty in 0..16i32 {
             for tx in 0..16i32 {
                 self.put(x + tx, y + ty, t[(ty * 16 + tx) as usize]);
+            }
+        }
+    }
+
+    /// Draw bitmap `n` (EGAHEAD's table, opaque) at text column `col`, pixel row `y`.
+    pub fn bitmap(&mut self, col: i32, y: i32, n: usize) {
+        let g = self.g;
+        let Some(b) = g.bitmaps.get(n) else { return };
+        let x = self.col_x(col);
+        for by in 0..b.height as i32 {
+            for bx in 0..b.width as i32 {
+                self.put(x + bx, y + by, b.pixels[(by * b.width as i32 + bx) as usize]);
             }
         }
     }

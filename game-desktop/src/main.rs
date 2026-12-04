@@ -6,8 +6,10 @@
 //! its audio samples to the sound device. No game logic lives here — the core
 //! owns it, so desktop and web stay pixel-identical.
 //!
-//! Usage: `game-desktop [GAME_DIR]` (default `game`). Arrow keys move, Space
-//! jumps, Esc quits.
+//! Usage: `game-desktop [GAME_DIR]` (default `game`). The controls are the
+//! original's (see `read_input`). Files the game writes (SCORES.CK1,
+//! SAVEDn.CK1) go to `GAME_DIR/saves`, so the original files are never
+//! overwritten; `KEEN_SAVE_DIR` picks another directory.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use game_core::{input, Game, EGA_PALETTE, HEIGHT, WIDTH};
+use game_core::{input, Game, Key as GameKey, EGA_PALETTE, HEIGHT, WIDTH};
 
 /// The EGA overscan border around the picture, in pixels.
 const BORDER: usize = 8;
@@ -31,8 +33,9 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "game".to_string());
     let dir = PathBuf::from(dir);
 
+    let save_dir = std::env::var_os("KEEN_SAVE_DIR").map(PathBuf::from).unwrap_or_else(|| dir.join("saves"));
     let mut game = Game::new();
-    if let Err(e) = load_files(&mut game, &dir) {
+    if let Err(e) = load_files(&mut game, &dir, &save_dir) {
         eprintln!("Could not read game files from {} ({e}); showing the test pattern.", dir.display());
     }
 
@@ -78,34 +81,21 @@ fn main() {
     let mut accumulator = Duration::ZERO;
     let mut last = Instant::now();
 
-    while window.is_open() && !window.is_key_down(Key::Escape) {
+    while window.is_open() && !game.quit_requested() {
         let now = Instant::now();
         accumulator += now - last;
         last = now;
 
-        // Enter restarts once the game is over or won.
-        if window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No) && (game.game_over() || game.won()) {
-            let _ = game.restart();
-        }
-        // F2 saves, F3 loads (SAVED0.CK1 in the game directory).
-        let save_path = dir.join("SAVED0.CK1");
-        if window.is_key_pressed(Key::F2, minifb::KeyRepeat::No) {
-            if let Err(e) = std::fs::write(&save_path, game.save()) {
-                eprintln!("could not save: {e}");
-            } else {
-                println!("saved to {}", save_path.display());
+        // Typed keys feed menus, prompts, name entry, hotkeys and cheats.
+        let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+        for k in window.get_keys_pressed(minifb::KeyRepeat::Yes) {
+            if let Some(key) = game_key(k, shift) {
+                game.key_down(key);
             }
         }
-        if window.is_key_pressed(Key::F3, minifb::KeyRepeat::No) {
-            match std::fs::read(&save_path) {
-                Ok(bytes) => {
-                    if let Err(e) = game.load_save(&bytes) {
-                        eprintln!("could not load: {e}");
-                    } else {
-                        println!("loaded from {}", save_path.display());
-                    }
-                }
-                Err(e) => eprintln!("no saved game ({e})"),
+        for k in window.get_keys_released() {
+            if let Some(key) = game_key(k, false) {
+                game.key_up(key);
             }
         }
 
@@ -118,6 +108,13 @@ fn main() {
         }
         if accumulator > TICK * 8 {
             accumulator = Duration::ZERO;
+        }
+
+        for (name, bytes) in game.take_writes() {
+            let path = save_dir.join(&name);
+            if let Err(e) = std::fs::create_dir_all(&save_dir).and_then(|_| std::fs::write(&path, bytes)) {
+                eprintln!("could not write {}: {e}", path.display());
+            }
         }
 
         // Keep roughly 0.1 s of audio queued ahead.
@@ -141,20 +138,31 @@ fn main() {
     }
 }
 
-/// Read the five required files from `dir` and hand them to the core.
-fn load_files(game: &mut Game, dir: &Path) -> std::io::Result<()> {
+/// Read the required files from `dir` and hand them to the core, then the
+/// optional ones (files in `save_dir` win over the originals).
+fn load_files(game: &mut Game, dir: &Path, save_dir: &Path) -> std::io::Result<()> {
     for name in REQUIRED {
         let path = find_case_insensitive(dir, name)?;
         let bytes = std::fs::read(path)?;
         game.load_file(name, &bytes);
     }
     // Sound effects and the 16 levels are optional (load whatever is present).
-    let mut optional: Vec<String> = vec!["SOUNDS.CK1".to_string()];
+    let mut optional: Vec<String> = [
+        "SOUNDS.CK1", "LEVEL81.CK1", "LEVEL90.CK1", "STORYTXT.CK1", "HELPTEXT.CK1", "ENDTEXT.CK1",
+        "PREVIEWS.CK1", "PREVIEW2.CK1", "PREVIEW3.CK1", "FINALE.CK1", "SCORES.CK1",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     for n in 1..=16 {
         optional.push(format!("LEVEL{n:02}.CK1"));
     }
+    for n in 1..=9 {
+        optional.push(format!("SAVED{n}.CK1"));
+    }
     for name in optional {
-        if let Ok(path) = find_case_insensitive(dir, &name) {
+        let found = find_case_insensitive(save_dir, &name).or_else(|_| find_case_insensitive(dir, &name));
+        if let Ok(path) = found {
             if let Ok(bytes) = std::fs::read(path) {
                 game.load_file(&name, &bytes);
             }
@@ -177,6 +185,33 @@ fn find_case_insensitive(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
         }
     }
     Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {name}")))
+}
+
+/// The typed key for a window key, if the game uses it.
+fn game_key(k: Key, shift: bool) -> Option<GameKey> {
+    let letter = |c: u8| GameKey::Char(if shift { c.to_ascii_uppercase() } else { c });
+    Some(match k {
+        Key::Enter | Key::NumPadEnter => GameKey::Enter,
+        Key::Escape => GameKey::Escape,
+        Key::Backspace => GameKey::Backspace,
+        Key::PageUp => GameKey::PageUp,
+        Key::PageDown => GameKey::PageDown,
+        Key::F1 => GameKey::F1,
+        Key::F2 => GameKey::F2,
+        Key::F5 => GameKey::F5,
+        Key::Space => GameKey::Char(b' '),
+        Key::Period => GameKey::Char(b'.'),
+        Key::Comma => GameKey::Char(b','),
+        Key::Minus => GameKey::Char(b'-'),
+        _ => {
+            let name = format!("{k:?}");
+            match name.as_bytes() {
+                [c] if c.is_ascii_alphabetic() => letter(c.to_ascii_lowercase()),
+                [b'K', b'e', b'y', d] if d.is_ascii_digit() => GameKey::Char(*d),
+                _ => return None,
+            }
+        }
+    })
 }
 
 /// Map the keyboard to the shared input bitfield.

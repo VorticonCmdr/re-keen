@@ -49,7 +49,7 @@ fn size_of(bytes: &[u8], alignment: u32) -> DecodeResult<usize> {
         return err("Missing expanded-length header");
     }
     let size = u32le(bytes, 0);
-    if !(size > 0 && size <= MAX_EXPANDED && size % alignment == 0) {
+    if !(size > 0 && size <= MAX_EXPANDED && size.is_multiple_of(alignment)) {
         return err("Invalid expanded length");
     }
     Ok(size as usize)
@@ -275,7 +275,7 @@ pub fn read_level(bytes: &[u8]) -> DecodeResult<Level> {
     }
     if !(u16le(&expanded, 4) == 2
         && plane_size >= width * height * 2
-        && plane_size % 16 == 0
+        && plane_size.is_multiple_of(16)
         && 32 + plane_size * 2 <= expanded.len())
     {
         return err("Invalid map planes");
@@ -434,7 +434,7 @@ pub fn decode_planar(
     plane_size: usize,
     masked: bool,
 ) -> DecodeResult<PlanarImage> {
-    if !(width > 0 && height > 0 && width % 8 == 0 && width * height <= 4 * 1024 * 1024) {
+    if !(width > 0 && height > 0 && width.is_multiple_of(8) && width * height <= 4 * 1024 * 1024) {
         return err("Invalid image dimensions");
     }
     let length = width / 8 * height;
@@ -486,6 +486,8 @@ pub struct Graphics {
     pub sprites: Vec<Sprite>,
     /// The 256 font glyphs, each 8x8 indexed pixels (0 = transparent).
     pub fonts: Vec<Vec<u8>>,
+    /// The still bitmaps (TITLE, IDLOGO, ...), unmasked, in header order.
+    pub bitmaps: Vec<PlanarImage>,
 }
 
 impl Graphics {
@@ -548,7 +550,12 @@ pub fn read_graphics(ega_head: &[u8], ega_latch: &[u8], ega_sprit: &[u8]) -> Dec
         });
     }
 
-    Ok(Graphics { header, tiles, sprites, fonts })
+    let mut bitmaps = Vec::with_capacity(header.bitmaps.len());
+    for spec in &header.bitmaps {
+        bitmaps.push(decode_planar(&latch, spec.width, spec.height, spec.offset, header.latch_plane, false)?);
+    }
+
+    Ok(Graphics { header, tiles, sprites, fonts, bitmaps })
 }
 
 // ---------------------------------------------------------------------------
@@ -574,7 +581,7 @@ pub fn read_sounds(bytes: &[u8]) -> DecodeResult<Vec<Sound>> {
         return err("Invalid PC speaker archive");
     }
     let first_offset = u16le(bytes, 16) as usize;
-    if !(first_offset >= 32 && first_offset % 16 == 0 && first_offset <= bytes.len()) {
+    if !(first_offset >= 32 && first_offset.is_multiple_of(16) && first_offset <= bytes.len()) {
         return err("Invalid sound directory");
     }
     let count = first_offset / 16 - 1;
