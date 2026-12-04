@@ -45,6 +45,16 @@ impl WebGame {
         self.game.begin()
     }
 
+    /// The running score.
+    pub fn score(&self) -> u32 {
+        self.game.score()
+    }
+
+    /// Whether the player has reached the level exit.
+    pub fn exit_reached(&self) -> bool {
+        self.game.exit_reached()
+    }
+
     /// Advance one fixed step with the host's input bitfield, then expand the
     /// indexed framebuffer into the RGBA buffer for presentation.
     pub fn tick(&mut self, input: u32) {

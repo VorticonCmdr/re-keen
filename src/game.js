@@ -86,12 +86,18 @@ async function main() {
     if (accumulator > TICK_MS * MAX_STEPS) accumulator = 0; // drop a long stall
     image.data.set(freshFrame());
     ctx.putImageData(image, 0, 0);
+    if (playing) {
+      const done = game.exit_reached();
+      status.textContent = done
+        ? `Exit reached! Score ${game.score()}.`
+        : `LEVEL01 · Score ${game.score()} — ← → move, Space jumps.`;
+    }
     requestAnimationFrame(loop);
   };
   requestAnimationFrame(loop);
-  status.textContent = playing
-    ? 'LEVEL01 — arrow keys scroll the map. “Enable sound” for the test tone.'
-    : `Test pattern${loadError ? ` (no game files: ${loadError})` : ''} — arrow keys move the box.`;
+  if (!playing) {
+    status.textContent = `Test pattern${loadError ? ` (no game files: ${loadError})` : ''} — arrow keys move the box.`;
+  }
 
   // --- audio (started on a user gesture) --------------------------------
   const audioButton = document.getElementById('audio');
@@ -123,7 +129,7 @@ async function loadLevel(game) {
     throw new Error('local files unavailable');
   }
   const names = await listing.json();
-  for (const want of ['EGAHEAD.CK1', 'EGALATCH.CK1', 'LEVEL01.CK1']) {
+  for (const want of ['EGAHEAD.CK1', 'EGALATCH.CK1', 'EGASPRIT.CK1', 'KEEN1.EXE', 'LEVEL01.CK1']) {
     const actual = names.find((n) => n.toUpperCase() === want);
     if (!actual) throw new Error(`missing ${want}`);
     const res = await fetch(`${base}__local_game/${encodeURIComponent(actual)}`);

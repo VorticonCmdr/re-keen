@@ -7,13 +7,16 @@
 //! all match.
 //!
 //! Steps so far: a test pattern and tone prove the boundary (step 1); the
-//! decoders live in [`formats`] (step 2); step 3 loads the real tiles and
-//! renders a scrolling level map. Input, physics and entities come next.
+//! decoders live in [`formats`] (step 2); the tiles, sprites and tile-info load
+//! and a playable Keen walks, jumps, collides and collects items in a scrolling
+//! level ([`world`]).
 
 pub mod formats;
+pub mod world;
 
-use formats::{read_graphics, read_level, Graphics, Level};
+use formats::{find_tile_info, read_graphics, read_level, unpack_pklite, Graphics, Level, TileInfo};
 use std::collections::HashMap;
+use world::World;
 
 /// One EGA tile is 16x16 pixels.
 pub const TILE: usize = 16;
@@ -54,10 +57,17 @@ enum Mode {
 pub struct Game {
     /// Host-provided file bytes, keyed by upper-case name (the core does no I/O).
     files: HashMap<String, Vec<u8>>,
-    /// Decoded tile set, once [`Game::begin`] succeeds.
+    /// Decoded tile set and sprites, once [`Game::begin`] succeeds.
     graphics: Option<Graphics>,
-    /// The current level's planes.
+    /// The current level's planes (mutable: collected items are cleared).
     level: Option<Level>,
+    /// Per-tile collision/behaviour from the executable.
+    tileinfo: Vec<TileInfo>,
+    /// Gameplay state (player, physics).
+    world: Option<World>,
+    /// Running score and whether the level exit was reached.
+    score: u32,
+    exit_reached: bool,
     /// Camera position in pixels (top-left of the viewport within the map).
     camera_x: i32,
     camera_y: i32,
@@ -84,6 +94,10 @@ impl Game {
             files: HashMap::new(),
             graphics: None,
             level: None,
+            tileinfo: Vec::new(),
+            world: None,
+            score: 0,
+            exit_reached: false,
             camera_x: 0,
             camera_y: 0,
             mode: Mode::Boot,
@@ -107,16 +121,32 @@ impl Game {
             .ok_or_else(|| format!("Missing {name}"))
     }
 
-    /// Decode the loaded graphics and the first level, then switch to playing.
-    /// Requires EGAHEAD.CK1, EGALATCH.CK1 and LEVEL01.CK1 to have been loaded.
+    /// Decode graphics (EGAHEAD/EGALATCH/EGASPRIT), the tile-info from the
+    /// executable (KEEN1.EXE), and LEVEL01, then spawn the player and play.
     pub fn begin(&mut self) -> Result<(), String> {
-        let graphics = read_graphics(self.file("EGAHEAD.CK1")?, self.file("EGALATCH.CK1")?)
-            .map_err(|e| e.to_string())?;
+        let graphics = read_graphics(
+            self.file("EGAHEAD.CK1")?,
+            self.file("EGALATCH.CK1")?,
+            self.file("EGASPRIT.CK1")?,
+        )
+        .map_err(|e| e.to_string())?;
         let level = read_level(self.file("LEVEL01.CK1")?).map_err(|e| e.to_string())?;
+
+        // Tile collision/behaviour lives in the unpacked executable.
+        let exe = unpack_pklite(self.file("KEEN1.EXE")?).map_err(|e| e.to_string())?;
+        let tileinfo = find_tile_info(&exe.image, graphics.tiles.len())
+            .ok_or("Could not locate tile info in KEEN1.EXE")?;
+
+        // Keen's collision box from its first walk frame's hitbox.
+        let hitbox = graphics.sprite("KEENWALKR1").map(|s| s.hitbox).unwrap_or([4.0, 1.0, 11.0, 23.0]);
+        let world = World::new(&level, hitbox);
+
         self.graphics = Some(graphics);
         self.level = Some(level);
-        self.camera_x = 0;
-        self.camera_y = 0;
+        self.tileinfo = tileinfo;
+        self.world = Some(world);
+        self.score = 0;
+        self.exit_reached = false;
         self.mode = Mode::Playing;
         Ok(())
     }
@@ -129,44 +159,65 @@ impl Game {
         match self.mode {
             Mode::Boot => self.draw_test_pattern(),
             Mode::Playing => {
-                self.scroll_camera();
+                self.step_world(input);
+                self.follow_camera();
                 self.render_level();
             }
         }
     }
 
-    /// Scroll the camera with the arrow keys, clamped to the map bounds.
-    fn scroll_camera(&mut self) {
-        let Some(level) = self.level.as_ref() else { return };
-        const SPEED: i32 = 3;
-        let dx = (self.input & input::RIGHT != 0) as i32 - (self.input & input::LEFT != 0) as i32;
-        let dy = (self.input & input::DOWN != 0) as i32 - (self.input & input::UP != 0) as i32;
-        let max_x = (level.width * TILE).saturating_sub(WIDTH) as i32;
-        let max_y = (level.height * TILE).saturating_sub(HEIGHT) as i32;
-        self.camera_x = (self.camera_x + dx * SPEED).clamp(0, max_x);
-        self.camera_y = (self.camera_y + dy * SPEED).clamp(0, max_y);
+    /// Step gameplay and apply what the player touched to the level/score.
+    fn step_world(&mut self, input: u32) {
+        let (Some(world), Some(level)) = (self.world.as_mut(), self.level.as_mut()) else { return };
+        let events = world.step(input, level, &self.tileinfo);
+        if events.reached_exit {
+            self.exit_reached = true;
+        }
+        for item in events.picked_up.iter().take(events.picked_count).flatten() {
+            let (cell, behaviour) = *item;
+            self.score += match behaviour {
+                6 => 500,
+                7 => 100,
+                8 => 200,
+                9 => 1000,
+                10 => 5000,
+                _ => 0, // inventory items and keys: collected, no points
+            };
+            level.tiles[cell] = 0; // remove the collected tile
+        }
     }
 
-    /// Blit the visible portion of the tile map into the framebuffer.
+    /// Centre the camera on the player, clamped to the map bounds.
+    fn follow_camera(&mut self) {
+        let (Some(world), Some(level)) = (self.world.as_ref(), self.level.as_ref()) else { return };
+        let p = &world.player;
+        let cx = (p.x + p.w / 2.0) as i32 - WIDTH as i32 / 2;
+        let cy = (p.y + p.h / 2.0) as i32 - HEIGHT as i32 / 2;
+        let max_x = (level.width * TILE).saturating_sub(WIDTH) as i32;
+        let max_y = (level.height * TILE).saturating_sub(HEIGHT) as i32;
+        self.camera_x = cx.clamp(0, max_x);
+        self.camera_y = cy.clamp(0, max_y);
+    }
+
+    /// Blit the visible tiles, then composite the player sprite over them.
     fn render_level(&mut self) {
-        // Disjoint field borrows so the framebuffer can be written while the
-        // graphics and level are read.
-        let Game { graphics, level, framebuffer, camera_x, camera_y, .. } = self;
+        let Game { graphics, level, world, framebuffer, camera_x, camera_y, .. } = self;
         let (Some(graphics), Some(level)) = (graphics.as_ref(), level.as_ref()) else { return };
         let fb = &mut framebuffer[..];
         fb.fill(0);
 
+        let (cam_x, cam_y) = (*camera_x, *camera_y);
         let width = level.width as i32;
         let height = level.height as i32;
         for sy in 0..HEIGHT {
-            let world_y = *camera_y + sy as i32;
+            let world_y = cam_y + sy as i32;
             let cell_y = world_y / TILE as i32;
             if cell_y < 0 || cell_y >= height {
                 continue;
             }
             let py = (world_y % TILE as i32) as usize;
             for sx in 0..WIDTH {
-                let world_x = *camera_x + sx as i32;
+                let world_x = cam_x + sx as i32;
                 let cell_x = world_x / TILE as i32;
                 if cell_x < 0 || cell_x >= width {
                     continue;
@@ -177,12 +228,31 @@ impl Game {
                 fb[sy * WIDTH + sx] = tile[py * TILE + px];
             }
         }
+
+        // Composite the player sprite (masked) over the tiles.
+        if let Some(world) = world.as_ref() {
+            let name = world.sprite_name();
+            if let Some(sprite) = graphics.sprite(&name) {
+                let (sx, sy) = world.sprite_pos();
+                blit_sprite(fb, sprite, sx as i32 - cam_x, sy as i32 - cam_y);
+            }
+        }
     }
 
     /// Borrow the indexed framebuffer for presentation. The shell maps indices
     /// through [`EGA_PALETTE`] and scales; the core shares no GPU code.
     pub fn framebuffer(&self) -> &[u8] {
         &self.framebuffer[..]
+    }
+
+    /// The running score.
+    pub fn score(&self) -> u32 {
+        self.score
+    }
+
+    /// Whether the player has reached the level exit.
+    pub fn exit_reached(&self) -> bool {
+        self.exit_reached
     }
 
     /// Fill `out` with the next mono audio samples at `sample_rate` Hz. Phase is
@@ -238,6 +308,27 @@ impl Game {
             for x in box_x..box_x + 24 {
                 fb[y * WIDTH + x] = colour;
             }
+        }
+    }
+}
+
+/// Composite a masked sprite onto the framebuffer at screen pixel (x, y).
+fn blit_sprite(fb: &mut [u8], sprite: &formats::Sprite, x: i32, y: i32) {
+    for row in 0..sprite.height as i32 {
+        let dy = y + row;
+        if dy < 0 || dy >= HEIGHT as i32 {
+            continue;
+        }
+        for col in 0..sprite.width as i32 {
+            let dx = x + col;
+            if dx < 0 || dx >= WIDTH as i32 {
+                continue;
+            }
+            let idx = row as usize * sprite.width + col as usize;
+            if sprite.mask.get(idx).copied().unwrap_or(true) {
+                continue; // transparent pixel keeps the background
+            }
+            fb[dy as usize * WIDTH + dx as usize] = sprite.pixels[idx];
         }
     }
 }

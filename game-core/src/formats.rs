@@ -465,25 +465,49 @@ pub fn decode_planar(
     Ok(PlanarImage { width, height, pixels, mask })
 }
 
-/// The decoded graphics the game renders with. Step 3 populates the 16x16 tile
-/// set (each a 256-byte indexed bitmap); fonts, bitmaps and masked sprites are
-/// decoded as later steps need them.
+/// A decoded, named masked sprite frame: indexed pixels plus a transparency
+/// mask (`true` = transparent) and the collision box in pixels [l, t, r, b].
+#[derive(Debug, Clone)]
+pub struct Sprite {
+    pub name: String,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+    pub mask: Vec<bool>,
+    pub hitbox: [f32; 4],
+}
+
+/// The decoded graphics the game renders with: the 16x16 tile set (each a
+/// 256-byte indexed bitmap) and the named masked sprite frames.
 #[derive(Debug, Clone)]
 pub struct Graphics {
     pub header: EgaHeader,
     pub tiles: Vec<Vec<u8>>,
+    pub sprites: Vec<Sprite>,
 }
 
-/// Decode EGAHEAD + EGALATCH into the tile set, decompressing the latch plane
-/// (LZW) when the header's compression flag is set.
-pub fn read_graphics(ega_head: &[u8], ega_latch: &[u8]) -> DecodeResult<Graphics> {
+impl Graphics {
+    /// Find a sprite frame by its exact name (e.g. "KEENWALKR1").
+    pub fn sprite(&self, name: &str) -> Option<&Sprite> {
+        self.sprites.iter().find(|s| s.name == name)
+    }
+}
+
+/// Decode EGAHEAD + EGALATCH + EGASPRIT into the tile set and sprite frames,
+/// decompressing each plane (LZW) when the header's compression flags are set.
+pub fn read_graphics(ega_head: &[u8], ega_latch: &[u8], ega_sprit: &[u8]) -> DecodeResult<Graphics> {
     let header = read_ega_header(ega_head)?;
     let latch = if header.compression & 2 != 0 {
         decode_lzw(ega_latch)?
     } else {
         ega_latch.to_vec()
     };
-    if latch.len() != header.latch_plane * 4 {
+    let sprites_plane = if header.compression & 1 != 0 {
+        decode_lzw(ega_sprit)?
+    } else {
+        ega_sprit.to_vec()
+    };
+    if latch.len() != header.latch_plane * 4 || sprites_plane.len() != header.sprite_plane * 5 {
         return err("Graphics plane sizes do not match the header");
     }
 
@@ -493,7 +517,118 @@ pub fn read_graphics(ega_head: &[u8], ega_latch: &[u8]) -> DecodeResult<Graphics
             decode_planar(&latch, 16, 16, header.tile_offset + id * 32, header.latch_plane, false)?;
         tiles.push(image.pixels);
     }
-    Ok(Graphics { header, tiles })
+
+    let mut sprites = Vec::with_capacity(header.sprites.len());
+    for spec in &header.sprites {
+        let image = decode_planar(
+            &sprites_plane,
+            spec.width,
+            spec.height,
+            spec.offset,
+            header.sprite_plane,
+            true,
+        )?;
+        sprites.push(Sprite {
+            name: spec.name.clone(),
+            width: spec.width,
+            height: spec.height,
+            pixels: image.pixels,
+            mask: image.mask.unwrap_or_default(),
+            hitbox: spec.hitbox,
+        });
+    }
+
+    Ok(Graphics { header, tiles, sprites })
+}
+
+// ---------------------------------------------------------------------------
+// Tile info (collision + behaviour), located inside the unpacked executable
+// ---------------------------------------------------------------------------
+
+/// Per-tile properties from the executable: `frames` of animation, a `behaviour`
+/// code (see the behaviour table; 1 = deadly, 17 = exit, 6..=21 = items/keys,
+/// -2 masked, -1 foreground), and the four collision edges (0 = open, 1 = solid,
+/// top also 2 = slippery, 3 = ice).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TileInfo {
+    pub frames: i16,
+    pub behaviour: i16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+    pub left: u16,
+}
+
+/// Locate the six tileinfo arrays inside the unpacked executable image by
+/// structure (offsets vary by release), returning one [`TileInfo`] per tile.
+/// Ported from the viewer's `findTileInfo`.
+pub fn find_tile_info(image: &[u8], tile_count: usize) -> Option<Vec<TileInfo>> {
+    if tile_count == 0 {
+        return None;
+    }
+    let length = tile_count * 12;
+    let word = |at: usize| u16le(image, at);
+    let iword = |at: usize| i16::from_le_bytes([image[at], image[at + 1]]);
+
+    let fits = |offset: usize, still: u16| -> bool {
+        // Animation array: static tiles carry `still` (1 or 0); animated groups
+        // of 2 or 4 occupy that many consecutive tiles all marked with the count.
+        let mut i = 0usize;
+        while i < tile_count {
+            let frames = word(offset + i * 2);
+            if frames != still && frames != 2 && frames != 4 {
+                return false;
+            }
+            let run = if frames > 1 { frames as usize } else { 1 };
+            for k in 1..run {
+                if i + k >= tile_count || word(offset + (i + k) * 2) != frames {
+                    return false;
+                }
+            }
+            i += run;
+        }
+        // Four collision arrays: values 0..=4, at least one solid.
+        let mut solid = 0;
+        for i in 0..tile_count * 4 {
+            let value = word(offset + tile_count * 4 + i * 2);
+            if value > 4 {
+                return false;
+            }
+            if value != 0 {
+                solid += 1;
+            }
+        }
+        // Behaviour array: in range [-2, 64].
+        for i in 0..tile_count {
+            let behaviour = iword(offset + tile_count * 2 + i * 2);
+            if !(-2..=64).contains(&behaviour) {
+                return false;
+            }
+        }
+        solid > 0
+    };
+
+    for still in [1u16, 0] {
+        let mut offset = 0usize;
+        while offset + length <= image.len() {
+            if fits(offset, still) {
+                let col_u16 = |index: usize, id: usize| word(offset + (index * tile_count + id) * 2);
+                let tiles = (0..tile_count)
+                    .map(|id| TileInfo {
+                        frames: iword(offset + id * 2),
+                        behaviour: iword(offset + (tile_count + id) * 2),
+                        top: col_u16(2, id),
+                        right: col_u16(3, id),
+                        bottom: col_u16(4, id),
+                        left: col_u16(5, id),
+                    })
+                    .collect();
+                return Some(tiles);
+            }
+            offset += 1;
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -898,7 +1033,12 @@ mod tests {
         assert_eq!(header.bitmaps.len(), 18);
         assert_eq!(header.sprites.len(), 119);
 
-        let graphics = read_graphics(&head, &game_file("EGALATCH.CK1").unwrap()).unwrap();
+        let graphics = read_graphics(
+            &head,
+            &game_file("EGALATCH.CK1").unwrap(),
+            &game_file("EGASPRIT.CK1").unwrap(),
+        )
+        .unwrap();
         assert_eq!(graphics.tiles.len(), 611);
         for tile in &graphics.tiles {
             assert_eq!(tile.len(), 256);
@@ -909,5 +1049,35 @@ mod tests {
         assert_eq!(total, 960_833);
         assert!(graphics.tiles[0][..16].iter().all(|&c| c == 0)); // tile 0 top row
         assert_eq!(graphics.tiles[1].iter().map(|&c| c as u64).sum::<u64>(), 3_105);
+
+        // Sprites: 119 named, masked frames. Keen's walk frames lead the list.
+        assert_eq!(graphics.sprites.len(), 119);
+        let keen = graphics.sprite("KEENWALKR1").unwrap();
+        assert_eq!((keen.width, keen.height), (16, 24));
+        assert_eq!(keen.pixels.iter().map(|&c| c as u64).sum::<u64>(), 1_356);
+        assert_eq!(keen.mask.iter().filter(|&&t| t).count(), 183);
+        assert_eq!(keen.hitbox, [4.0, 1.0, 11.0, 23.0]);
+        assert!(graphics.sprite("YORPSTAND1").is_some());
+    }
+
+    #[test]
+    fn golden_tileinfo() {
+        let Some(exe) = game_file("KEEN1.EXE") else {
+            eprintln!("skipping golden_tileinfo: game/ not present");
+            return;
+        };
+        let image = unpack_pklite(&exe).unwrap().image;
+        let info = find_tile_info(&image, 611).expect("tileinfo located");
+        assert_eq!(info.len(), 611);
+        // Counts and a specific tile match the JS findTileInfo.
+        assert_eq!(info.iter().filter(|t| t.top > 0).count(), 162);
+        assert_eq!(
+            info.iter().filter(|t| t.top > 0 && t.right > 0 && t.bottom > 0 && t.left > 0).count(),
+            123
+        );
+        assert_eq!(info.iter().filter(|t| t.behaviour == 1).count(), 33); // deadly
+        assert_eq!(info.iter().position(|t| t.behaviour == 17), Some(159)); // exit
+        let solid = info[34];
+        assert_eq!((solid.top, solid.right, solid.bottom, solid.left), (1, 1, 1, 1));
     }
 }
