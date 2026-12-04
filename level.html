@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#111723"><title>Keen · Level studio</title></head>
+<body>
+<header class="app-header">
+  <a class="brand" href="./level.html"><span class="brand-icon">K</span><span>LEVEL STUDIO<small>COMMANDER KEEN / EPISODE 01</small></span></a>
+  <div class="file-actions"><a href="./viewer.html" class="quiet-link">Asset viewer ↗</a><button id="import">Open game files</button><button id="new-level">New level</button><button id="export" class="primary" disabled>↓ Download .CK1</button></div>
+  <input id="files" type="file" multiple accept=".ck1" hidden><input id="folder" type="file" webkitdirectory multiple hidden>
+</header>
+<div class="workspace">
+<aside class="left-panel">
+  <section class="level-section"><div class="section-title"><h2>Your levels</h2><button id="open-folder" class="text-button">Open folder</button></div><label class="visually-hidden" for="level-list">Open level</label><select id="level-list"><option>No levels loaded</option></select><div class="level-details"><span id="dimensions">— × — tiles</span><button id="resize" class="text-button" disabled>Resize</button></div></section>
+  <section class="palette-section">
+    <div class="palette-tabs" role="tablist" aria-label="Painting layer"><button id="tiles-tab" role="tab" aria-selected="true">Tiles</button><button id="objects-tab" role="tab" aria-selected="false">Objects</button></div>
+    <div class="palette-filter"><label><span class="visually-hidden">Search palette</span><input id="palette-search" type="search" placeholder="Find a tile by number…"></label><button id="favorite-filter" title="Show favorites" aria-pressed="false">☆</button></div>
+    <div class="palette-options"><label><input id="used-only" type="checkbox"> Used in level</label><span id="palette-count">0 tiles</span></div>
+    <div id="recent" class="recent" aria-label="Recently used tiles"></div>
+    <div id="palette" class="palette" aria-label="Tile palette"><p class="palette-empty">Open your game files to see the original tiles.</p></div>
+    <p id="palette-hint" class="palette-hint">Right-click a tile to favorite it.</p>
+  </section>
+  <section class="selected-section"><canvas id="selected-preview" width="48" height="48"></canvas><div><strong id="selected-name">Tile 143</strong><span id="selected-subtitle">Click a tile, then paint.</span></div><button id="favorite-selected" title="Favorite selected tile" aria-label="Favorite selected tile">☆</button></section>
+</aside>
+<main class="editor-main">
+  <div class="editor-heading"><div><span class="eyebrow">LEVEL EDITOR</span><h1 id="level-title">Make Mars your own.</h1></div><div class="heading-actions"><div id="draft-state" role="status">Open game files to begin</div><button id="toggle-details" class="compact-details" aria-expanded="false" aria-controls="details-panel">Inspector</button></div></div>
+  <div class="toolbar" aria-label="Editing tools">
+    <div id="tools" class="tools">
+      <button data-tool="brush" class="active" title="Brush (B)" aria-pressed="true"><span>✎</span> Brush <kbd>B</kbd></button>
+      <button data-tool="erase" title="Eraser (E)" aria-pressed="false"><span>▱</span> Erase <kbd>E</kbd></button>
+      <button data-tool="fill" title="Flood fill (F)" aria-pressed="false"><span>▧</span> Fill <kbd>F</kbd></button>
+      <button data-tool="rectangle" title="Rectangle (R)" aria-pressed="false"><span>□</span> Rect <kbd>R</kbd></button>
+      <button data-tool="select" title="Select (S)" aria-pressed="false"><span>▣</span> Select <kbd>S</kbd></button>
+      <button data-tool="pick" title="Eyedropper (I), or Alt-click" aria-pressed="false"><span>⌖</span> Pick <kbd>I</kbd></button>
+      <button data-tool="pan" title="Pan (H), hold Space, or middle-drag" aria-pressed="false"><span>✥</span> Pan <kbd>H</kbd></button>
+    </div>
+    <div class="history-tools"><button id="undo" title="Undo (Ctrl/⌘ Z)" aria-label="Undo" disabled>↶</button><button id="redo" title="Redo (Ctrl/⌘ Shift Z)" aria-label="Redo" disabled>↷</button><button id="help" title="Keyboard shortcuts" aria-label="Help and keyboard shortcuts">?</button></div>
+  </div>
+  <div class="canvas-options"><div><label>Brush <select id="brush-size"><option value="1">1 × 1</option><option value="2">2 × 2</option><option value="3">3 × 3</option><option value="5">5 × 5</option></select></label><label>Erase tile <input id="erase-tile" type="number" min="0" max="610" value="143" aria-label="Eraser tile number"></label><label><input id="outline" type="checkbox"> Outline rectangle</label></div><div><label><input id="show-grid" type="checkbox" checked> Grid</label><label><input id="show-objects" type="checkbox" checked> Objects</label></div></div>
+  <div id="viewport" class="viewport" tabindex="0" aria-label="Level canvas. Arrow keys move the cursor, Enter paints, plus and minus zoom.">
+    <canvas id="map" aria-label="Editable level map"></canvas>
+    <div id="welcome" class="welcome"><span>✦</span><h2>Every adventure starts with a tile.</h2><p>Open your original game folder, or make a new level.<br>Your edits stay in the browser until you download them.</p><div><button id="welcome-open" class="primary">Open game folder</button><button id="welcome-new">Create a level</button></div></div>
+    <div id="selection-actions" class="selection-actions" hidden><span id="selection-size"></span><button id="copy">Copy</button><button id="cut">Cut</button><button id="paste">Paste</button><button id="flip-h" title="Flip selection horizontally">↔ Flip</button><button id="flip-v" title="Flip selection vertically">↕ Flip</button><button id="clear-selection" aria-label="Deselect">✕</button></div>
+    <div id="paste-hint" class="paste-hint" hidden>Click to place the copied area · Esc to cancel</div>
+  </div>
+  <div class="canvas-footer"><span id="cursor-status">Ready when you are.</span><div class="zoom-tools"><button id="zoom-out" aria-label="Zoom out">−</button><label class="visually-hidden" for="zoom">Zoom</label><select id="zoom"><option value="0.25">25%</option><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.5">150%</option><option value="2" selected>200%</option><option value="3">300%</option><option value="4">400%</option><option value="6">600%</option><option value="8">800%</option></select><button id="zoom-in" aria-label="Zoom in">+</button><button id="fit">Fit level</button></div></div>
+  <div id="message" class="message" role="status" aria-live="polite">Tip: right-click the map to pick a tile. Hold Space to pan.</div>
+</main>
+<aside class="right-panel" id="details-panel"><button id="close-details" class="compact-details" aria-label="Close inspector">Close ✕</button>
+  <section><div class="section-title"><h2>Navigator</h2><span id="map-kind">KEEN 1</span></div><canvas id="minimap" width="224" height="140" tabindex="0" role="img" aria-label="Level overview. Click to navigate."></canvas><p class="muted small">Click the overview to jump anywhere.</p></section>
+  <section><div class="section-title"><h2>Layers</h2><span>02</span></div><button id="tile-layer" class="layer-button active"><span class="layer-icon">▦</span><span>Scenery<small>Tiles & terrain</small></span><span class="layer-check">●</span></button><button id="object-layer" class="layer-button"><span class="layer-icon">♟</span><span>Objects<small>Enemies & start points</small></span><span class="layer-check">○</span></button><p id="layer-note" class="muted small">Painting only changes the active layer.</p></section>
+  <section><div class="section-title"><h2>Cell inspector</h2><button id="go-to" class="text-button">Go to…</button></div><dl class="inspector"><dt>Position</dt><dd id="inspect-position">—</dd><dt>Tile</dt><dd id="inspect-tile">—</dd><dt>Object</dt><dd id="inspect-object">—</dd></dl><div id="cell-edit" class="cell-edit" hidden><label>Tile ID<input id="cell-tile" type="number" min="0" max="65535"></label><label>Object ID<input id="cell-object" type="number" min="0" max="65535"></label><button id="apply-cell">Apply to cell</button></div><p class="muted small">Use arrow keys to move the cursor. Enter paints the selected tile.</p></section>
+  <section><div class="section-title"><h2>Level check</h2><button id="check" class="text-button">Refresh</button></div><div id="validation" class="validation">Open a level to check its layout.</div></section>
+  <section class="safety-note"><span>◈</span><p>Your original files stay untouched.<br>Edits are saved locally as drafts.</p></section>
+</aside>
+</div>
+<dialog id="settings"><form id="settings-form"><div class="dialog-title"><h2 id="settings-title">New level</h2><button type="button" data-close="settings" aria-label="Close settings">✕</button></div><p id="settings-description" class="muted">Start with a blank canvas, then build your world.</p><label>File name<input id="file-name" value="LEVEL17.CK1" required pattern="[Ll][Ee][Vv][Ee][Ll][0-9]{2}\.[Cc][Kk]1"></label><div class="form-row"><label>Width, in tiles<input id="level-width" type="number" min="3" max="256" value="64" required></label><label>Height, in tiles<input id="level-height" type="number" min="3" max="256" value="32" required></label></div><label>Background tile<input id="background-tile" type="number" min="0" max="610" value="143" required></label><label id="anchor-label" hidden>Keep existing content<select id="resize-anchor"><option value="top-left">At the top left</option><option value="center">Centered</option></select></label><p id="settings-error" role="alert"></p><div class="dialog-actions"><button type="button" data-close="settings">Cancel</button><button id="settings-submit" class="primary" type="submit">Create level</button></div></form></dialog>
+<dialog id="help-dialog"><div class="dialog-title"><h2>Make yourself at home.</h2><button data-close="help-dialog" aria-label="Close help">✕</button></div><div class="shortcut-list"><p><kbd>B</kbd> Brush <kbd>E</kbd> Eraser <kbd>F</kbd> Flood fill</p><p><kbd>R</kbd> Rectangle <kbd>S</kbd> Selection <kbd>I</kbd> Eyedropper <kbd>H</kbd> Pan</p><p><kbd>Space + drag</kbd> Pan <kbd>Alt + click</kbd> or <kbd>Right-click</kbd> Pick</p><p><kbd>Ctrl/⌘ Z</kbd> Undo <kbd>Ctrl/⌘ Shift Z</kbd> Redo</p><p><kbd>Ctrl/⌘ C / X / V</kbd> Copy, cut, and paste selection</p><p><kbd>Delete</kbd> Clear selection <kbd>Esc</kbd> Cancel / deselect</p><p><kbd>+ / −</kbd> Zoom <kbd>0</kbd> Fit <kbd>G</kbd> Grid <kbd>Tab</kbd> Change layer (on canvas)</p><p><kbd>Arrows</kbd> Move cursor <kbd>Enter</kbd> Paint <kbd>Ctrl/⌘ S</kbd> Download level</p></div><p class="muted">Select an area to copy both layers together. In Objects, pick enemies or enter any object number. World-map entrances use a different palette.</p></dialog>
+<dialog id="goto-dialog"><form id="goto-form"><div class="dialog-title"><h2>Go to a tile</h2><button type="button" data-close="goto-dialog" aria-label="Close go to">✕</button></div><div class="form-row"><label>Column (from 0)<input id="goto-x" type="number" min="0" value="0" required></label><label>Row (from 0)<input id="goto-y" type="number" min="0" value="0" required></label></div><button class="primary" type="submit">Go to tile</button></form></dialog>
+<script type="module" src="/src/level-editor.js"></script>
+</body></html>
