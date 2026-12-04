@@ -75,6 +75,26 @@ impl WebGame {
         self.game.levels_done()
     }
 
+    /// How many of the four ship parts have been collected.
+    pub fn parts(&self) -> u32 {
+        self.game.parts()
+    }
+
+    /// Whether the player owns the pogo stick.
+    pub fn has_pogo(&self) -> bool {
+        self.game.has_pogo()
+    }
+
+    /// Whether the pogo is currently bouncing.
+    pub fn pogo_active(&self) -> bool {
+        self.game.pogo_active()
+    }
+
+    /// Whether all four ship parts have been collected (the game is won).
+    pub fn won(&self) -> bool {
+        self.game.won()
+    }
+
     /// Debug: player world x/y and camera x/y, as [px, py, camx, camy].
     pub fn debug_state(&self) -> Vec<f32> {
         self.game.debug_state()

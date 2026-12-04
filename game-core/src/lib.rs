@@ -78,6 +78,13 @@ pub struct Game {
     current_level: u8,
     levels_done: [bool; 17],
     carry_ammo: u32,
+    /// Inventory carried through the whole game: the four ship parts (joystick,
+    /// battery, vacuum, whiskey), raygun, pogo, and the four keycards.
+    parts: [bool; 4],
+    has_raygun: bool,
+    has_pogo: bool,
+    keys: [bool; 4],
+    won: bool,
     /// PC-speaker effects and the one currently playing.
     sounds: Vec<Sound>,
     active_sound: Option<usize>,
@@ -118,6 +125,11 @@ impl Game {
             current_level: 0,
             levels_done: [false; 17],
             carry_ammo: 5,
+            parts: [false; 4],
+            has_raygun: false,
+            has_pogo: false,
+            keys: [false; 4],
+            won: false,
             sounds: Vec::new(),
             active_sound: None,
             active_priority: 0,
@@ -178,6 +190,11 @@ impl Game {
         self.exit_reached = false;
         self.levels_done = [false; 17];
         self.carry_ammo = 5;
+        self.parts = [false; 4];
+        self.has_raygun = false;
+        self.has_pogo = false;
+        self.keys = [false; 4];
+        self.won = false;
         self.mode = Mode::Playing;
 
         if self.open_map().is_err() {
@@ -205,10 +222,14 @@ impl Game {
         let graphics = self.graphics.as_ref().ok_or("graphics not loaded")?;
         let mut world = World::new(&level, graphics);
         world.set_ammo(self.carry_ammo);
+        if self.has_pogo {
+            world.grant_pogo();
+        }
         self.level = Some(level);
         self.world = Some(world);
         self.on_map = false;
         self.current_level = n;
+        self.keys = [false; 4]; // keycards are per-level in Keen 1
         Ok(())
     }
 
@@ -268,17 +289,11 @@ impl Game {
         } else if events.hit_wall {
             self.play_sound("SHOTHIT");
         }
-        if events.reached_exit {
-            self.play_sound("LVLDONESND");
-            self.return_to_map();
-        }
-        if let Some(n) = events.enter_level {
-            self.play_sound("GOINDOORSND");
-            let _ = self.enter_level(n); // a missing file just leaves us on the map
-        }
         if events.died {
             self.play_sound("KEENDIESND");
         }
+
+        // Apply pickups to score and inventory while still in the level.
         for item in events.picked_up.iter().take(events.picked_count).flatten() {
             let behaviour = item.1;
             self.score += match behaviour {
@@ -287,13 +302,40 @@ impl Game {
                 8 => 200,
                 9 => 1000,
                 10 => 5000,
-                _ => 0, // inventory items and keys: collected, no points
+                _ => 0,
             };
+            match behaviour {
+                11..=14 => self.parts[(behaviour - 11) as usize] = true, // ship parts
+                15 => self.has_raygun = true, // ammo is added in World
+                16 => {
+                    self.has_pogo = true;
+                    if let Some(w) = self.world.as_mut() {
+                        w.grant_pogo();
+                    }
+                }
+                18..=21 => self.keys[(behaviour - 18) as usize] = true,
+                _ => {}
+            }
             self.play_sound(match behaviour {
                 6..=10 => "GOTBONUSSND",
+                11..=14 => "GOTPARTSND",
                 18..=21 => "GETCARDSND",
                 _ => "GOTITEMSND",
             });
+        }
+        // Collecting all four ship parts wins the game.
+        if self.parts.iter().all(|&p| p) {
+            self.won = true;
+        }
+
+        // Screen transitions happen after pickups are banked.
+        if events.reached_exit {
+            self.play_sound("LVLDONESND");
+            self.return_to_map();
+        }
+        if let Some(n) = events.enter_level {
+            self.play_sound("GOINDOORSND");
+            let _ = self.enter_level(n); // a missing file just leaves us on the map
         }
     }
 
@@ -401,6 +443,31 @@ impl Game {
     /// How many of the 16 levels are finished.
     pub fn levels_done(&self) -> u32 {
         self.levels_done[1..=16].iter().filter(|&&d| d).count() as u32
+    }
+
+    /// How many of the four ship parts have been collected.
+    pub fn parts(&self) -> u32 {
+        self.parts.iter().filter(|&&p| p).count() as u32
+    }
+
+    /// Whether the player owns the pogo stick.
+    pub fn has_pogo(&self) -> bool {
+        self.has_pogo
+    }
+
+    /// Whether the pogo stick is currently bouncing.
+    pub fn pogo_active(&self) -> bool {
+        !self.on_map && self.world.as_ref().map(|w| w.pogo_active()).unwrap_or(false)
+    }
+
+    /// How many keycards are held (reset on each new level).
+    pub fn keys(&self) -> u32 {
+        self.keys.iter().filter(|&&k| k).count() as u32
+    }
+
+    /// Whether all four ship parts have been collected (the game is won).
+    pub fn won(&self) -> bool {
+        self.won
     }
 
     /// Remaining raygun ammo (carried between levels).
@@ -571,6 +638,30 @@ mod tests {
         game.return_to_map();
         assert!(game.on_map());
         assert_eq!(game.levels_done(), 1, "the finished level is recorded");
+    }
+
+    #[test]
+    fn ship_parts_and_pogo_exist_in_the_levels() {
+        use formats::{find_tile_info, read_level, unpack_pklite};
+        if game_file("KEEN1.EXE").is_none() {
+            return;
+        }
+        let info = find_tile_info(&unpack_pklite(&game_file("KEEN1.EXE").unwrap()).unwrap().image, 611).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for n in 1..=16 {
+            let Some(bytes) = game_file(&format!("LEVEL{n:02}.CK1")) else { continue };
+            let level = read_level(&bytes).unwrap();
+            for &t in &level.tiles {
+                if let Some(ti) = info.get(t as usize) {
+                    seen.insert(ti.behaviour);
+                }
+            }
+        }
+        // Behaviours 11..=14 are the four ship parts; 16 is the pogo.
+        for part in 11..=14 {
+            assert!(seen.contains(&part), "ship part behaviour {part} must appear in some level");
+        }
+        assert!(seen.contains(&16), "the pogo (behaviour 16) must appear in some level");
     }
 
     #[test]

@@ -87,13 +87,14 @@ async function main() {
     image.data.set(freshFrame());
     ctx.putImageData(image, 0, 0);
     if (playing) {
-      if (game.exit_reached()) {
-        status.textContent = `All levels complete! Score ${game.score()}.`;
+      if (game.won()) {
+        status.textContent = `You got all 4 ship parts and won! Score ${game.score()}.`;
       } else if (game.on_map()) {
-        status.textContent = `World map · ${game.levels_done()}/16 done · Score ${game.score()} — ← ↑ → ↓ walk, ↑/Space enters a level.`;
+        status.textContent = `World map · Parts ${game.parts()}/4 · ${game.levels_done()}/16 levels · Score ${game.score()} — ← ↑ → ↓ walk, ↑/Space enters a level.`;
       } else {
         const n = String(game.current_level()).padStart(2, '0');
-        status.textContent = `LEVEL${n} · Score ${game.score()} · Ammo ${game.ammo()} — ← → move, Space jumps, Ctrl fires.`;
+        const pogo = game.has_pogo() ? (game.pogo_active() ? ' · POGO' : ' · pogo (↓+Space)') : '';
+        status.textContent = `LEVEL${n} · Parts ${game.parts()}/4 · Score ${game.score()} · Ammo ${game.ammo()}${pogo} — ← → move, Space jumps, Ctrl fires.`;
       }
     }
     requestAnimationFrame(loop);

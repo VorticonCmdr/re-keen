@@ -21,6 +21,8 @@ const GRAVITY: f32 = 0.5;
 const MAX_FALL: f32 = 9.0;
 const WALK_SPEED: f32 = 2.0;
 const JUMP_VELOCITY: f32 = -7.5;
+const POGO_VELOCITY: f32 = -8.5; // a plain pogo bounce, higher than a jump
+const POGO_HIGH: f32 = -11.0; // holding Jump bounces higher still
 const SHOT_SPEED: f32 = 6.0;
 const START_AMMO: u32 = 5;
 
@@ -153,6 +155,8 @@ pub struct World {
     actors: Vec<Actor>,
     shots: Vec<Shot>,
     ammo: u32,
+    has_pogo: bool,
+    pogo: bool,
     prev_input: u32,
     spawn_x: f32,
     spawn_y: f32,
@@ -242,12 +246,33 @@ impl World {
             anim: 0,
             alive: true,
         };
-        World { player, kind, actors, shots: Vec::new(), ammo: START_AMMO, prev_input: 0, spawn_x: x, spawn_y: y }
+        World {
+            player,
+            kind,
+            actors,
+            shots: Vec::new(),
+            ammo: START_AMMO,
+            has_pogo: false,
+            pogo: false,
+            prev_input: 0,
+            spawn_x: x,
+            spawn_y: y,
+        }
     }
 
     /// Seed carried-over ammo when entering a level.
     pub fn set_ammo(&mut self, ammo: u32) {
         self.ammo = ammo;
+    }
+
+    /// Allow pogo bouncing (the player already owns the pogo stick).
+    pub fn grant_pogo(&mut self) {
+        self.has_pogo = true;
+    }
+
+    /// Whether the pogo stick is currently active (bouncing).
+    pub fn pogo_active(&self) -> bool {
+        self.pogo
     }
 
     pub fn actors(&self) -> &[Actor] {
@@ -272,10 +297,18 @@ impl World {
         // --- player ---
         let left = input & input::LEFT != 0;
         let right = input & input::RIGHT != 0;
+        let down = input & input::DOWN != 0;
         let jump = input & input::JUMP != 0;
         let jump_pressed = jump && (self.prev_input & input::JUMP == 0);
         let fire_pressed = (input & input::FIRE != 0) && (self.prev_input & input::FIRE == 0);
         self.prev_input = input;
+
+        // Down+Jump toggles the pogo stick once owned; that press is not a jump.
+        let pogo_toggle = self.has_pogo && down && jump_pressed;
+        if pogo_toggle {
+            self.pogo = !self.pogo;
+        }
+        let pogo = self.pogo;
 
         let p = &mut self.player;
         p.vx = match (left, right) {
@@ -288,7 +321,14 @@ impl World {
         } else if right && !left {
             p.facing = Facing::Right;
         }
-        if jump_pressed && p.on_ground {
+        if pogo {
+            // Bounce automatically off the ground; holding Jump bounces higher.
+            if p.on_ground {
+                p.vy = if jump { POGO_HIGH } else { POGO_VELOCITY };
+                p.on_ground = false;
+                events.jumped = true;
+            }
+        } else if jump_pressed && !pogo_toggle && p.on_ground {
             p.vy = JUMP_VELOCITY;
             p.on_ground = false;
             events.jumped = true;
@@ -769,6 +809,44 @@ mod tests {
         }
         assert!(died);
         assert_eq!((world.player.x, world.player.y), spawn); // respawned
+    }
+
+    #[test]
+    fn pogo_bounces_higher_than_a_jump() {
+        let level = make_level(|_, _, _| {});
+        let i = info();
+
+        // With the pogo: Down+Jump enables it, then it bounces on its own.
+        let mut world = World::new(&level, &graphics());
+        world.grant_pogo();
+        for _ in 0..40 {
+            world.step(0, &level, &i);
+        }
+        let ground = world.player.y;
+        world.step(input::DOWN | input::JUMP, &level, &i);
+        assert!(world.pogo_active(), "Down+Jump turns the pogo on");
+        let mut apex = world.player.y;
+        for _ in 0..60 {
+            world.step(0, &level, &i);
+            apex = apex.min(world.player.y);
+        }
+        let pogo_height = ground - apex;
+
+        // A plain jump from the same spot, for comparison.
+        let mut plain = World::new(&level, &graphics());
+        for _ in 0..40 {
+            plain.step(0, &level, &i);
+        }
+        let g2 = plain.player.y;
+        let mut apex2 = plain.player.y;
+        plain.step(input::JUMP, &level, &i);
+        for _ in 0..60 {
+            plain.step(0, &level, &i);
+            apex2 = apex2.min(plain.player.y);
+        }
+        let jump_height = g2 - apex2;
+
+        assert!(pogo_height > jump_height, "pogo {pogo_height} should exceed jump {jump_height}");
     }
 
     #[test]
