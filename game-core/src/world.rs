@@ -517,6 +517,7 @@ fn clip(o: &mut Obj, level: &Level, info: &[TileInfo], gates: bool) -> u8 {
 }
 
 /// The level or world map simulation.
+#[derive(Clone)]
 pub struct World {
     pub kind: WorldKind,
     objs: Vec<Obj>,
@@ -1080,12 +1081,15 @@ impl World {
             Think::KeenExit => {
                 o.dx = 0x3c * tics;
                 o.sprite = spr::KEEN_WALK_R + (anim16 & 3) as u16;
+                // x is the door's right post (two columns past the left post
+                // Keen touched). The post and the column after it are drawn
+                // over him, so he vanishes into the doorway.
                 let (x, y) = (o.timer, o.aux);
                 self.overlays.extend([
-                    (0xa0, (x - 2) * 16, y * 16),
-                    (0xa0, (x - 2) * 16, y * 16 + 16),
-                    (BLANK_TILE, (x - 1) * 16, y * 16),
-                    (BLANK_TILE, (x - 1) * 16, y * 16 + 16),
+                    (0xa0, x * 16, y * 16),
+                    (0xa0, x * 16, y * 16 + 16),
+                    (BLANK_TILE, (x + 1) * 16, y * 16),
+                    (BLANK_TILE, (x + 1) * 16, y * 16 + 16),
                 ]);
                 if x << 12 <= o.x {
                     o.active = false;

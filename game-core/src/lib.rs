@@ -1084,6 +1084,13 @@ impl Game {
         self.start_finale();
     }
 
+    /// Development hook for tools such as a play-through bot: the running
+    /// simulation, to clone and try inputs on.
+    #[doc(hidden)]
+    pub fn sim(&self) -> Option<(&World, &Level, &[formats::TileInfo], &world::Inventory, &world::Rng)> {
+        Some((self.world.as_ref()?, self.level.as_ref()?, &self.tileinfo, &self.inv, &self.rng))
+    }
+
     /// Development hook: start level `n` (1..=16) directly, from the map.
     pub fn warp(&mut self, n: u8) -> Result<(), String> {
         if !self.on_map {
