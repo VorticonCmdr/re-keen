@@ -196,8 +196,11 @@ async function loadLevel(game) {
     if (!res.ok) throw new Error(`could not read ${actual}`);
     game.load_file(want, new Uint8Array(await res.arrayBuffer()));
   };
-  for (const want of wanted) await fetchFile(want, true);
-  for (const want of extra) await fetchFile(want, false);
+  // Fetch everything at once; the core only decodes in title() below.
+  await Promise.all([
+    ...wanted.map((want) => fetchFile(want, true)),
+    ...extra.map((want) => fetchFile(want, false)),
+  ]);
   game.title(); // the intro and title screens. Throws if decoding fails.
 }
 
