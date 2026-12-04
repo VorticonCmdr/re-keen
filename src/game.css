@@ -33,7 +33,8 @@ h1 {
   aspect-ratio: 320 / 200;
   image-rendering: pixelated;
   background: #000;
-  border: 1px solid #333;
+  border: 24px solid #00aaaa; /* the EGA overscan border (cyan in the game) */
+  box-sizing: content-box;
 }
 
 .controls {

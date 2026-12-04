@@ -69,6 +69,7 @@ async function main() {
     return frame;
   };
 
+  let lastBorder = '';
   // --- input -------------------------------------------------------------
   let input = 0;
   const onKey = (down) => (e) => {
@@ -118,6 +119,8 @@ async function main() {
     if (accumulator > TICK_MS * MAX_STEPS) accumulator = 0; // drop a long stall
     image.data.set(freshFrame());
     ctx.putImageData(image, 0, 0);
+    const border = game.border_css();
+    if (border !== lastBorder) canvas.style.borderColor = lastBorder = border;
     if (playing) {
       if (game.on_title()) {
         status.textContent = 'Press Space to continue.';

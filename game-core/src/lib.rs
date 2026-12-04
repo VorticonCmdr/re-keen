@@ -84,6 +84,70 @@ enum Mode {
     /// The "Keens Left" window over the map (at game start and after each
     /// death): closes after a moment or on a key, then waits for release.
     KeensLeft { timer: u32, released: bool },
+    /// A Yorp statue's message (`FUN_255a`); only Enter closes it.
+    Statue,
+    /// The ship's "missing parts" window (`FUN_abc2`, code 0x14).
+    Ship { pressed: bool },
+    /// A map teleporter (`FUN_abc2`, codes with bit 0x20) or the arrival
+    /// after level 13's teleporter: 16 animation frames on the source cell,
+    /// Keen moves, 16 frames on the destination, then wait for release.
+    Teleport { stage: u8, frame: u32, src: Option<usize>, dst: usize },
+}
+
+/// The map teleporters (`DS:2896`): cell and whether it stands on ice.
+const TELEPORTERS: [(i32, i32, bool); 3] = [(28, 6, true), (36, 5, true), (62, 37, false)];
+
+/// Text shown by the game, read from KEEN1.EXE so that none of it lives in
+/// this repository.
+#[derive(Default)]
+struct ExeText {
+    /// Yorp-statue messages by level number.
+    statues: Vec<(u8, Vec<String>)>,
+    press_enter: String,
+    /// The ship window: the message, the closing line, "press a ", "key:".
+    ship: Vec<String>,
+}
+
+impl ExeText {
+    /// The statue lines follow the item points table (500, 100, 200, 1000,
+    /// 5000): seven messages of 7, 7, 7, 7, 4, 7 and 6 lines, then the
+    /// "press Enter" prompt. The ship's strings end just before the
+    /// keyboard/joystick words.
+    fn find(image: &[u8]) -> ExeText {
+        let cstr = |at: usize| -> (String, usize) {
+            let end = image[at..].iter().position(|&b| b == 0).map_or(image.len(), |e| at + e);
+            (String::from_utf8_lossy(&image[at..end]).into_owned(), end + 1)
+        };
+        let mut t = ExeText::default();
+        let points = [0xf4u8, 0x01, 0x64, 0x00, 0xc8, 0x00, 0xe8, 0x03, 0x88, 0x13];
+        if let Some(p) = image.windows(points.len()).position(|w| w == points) {
+            let mut at = p + points.len();
+            for (level, lines) in [(2u8, 7), (6, 7), (9, 7), (10, 7), (11, 4), (12, 7), (15, 6)] {
+                let mut msg = Vec::new();
+                for _ in 0..lines {
+                    let (line, next) = cstr(at);
+                    msg.push(line.trim_end_matches('\n').to_string());
+                    at = next;
+                }
+                t.statues.push((level, msg));
+            }
+            t.press_enter = cstr(at).0;
+        }
+        let tail = b"\0key:\0button:\0";
+        if let Some(k) = image.windows(tail.len()).position(|w| w == tail) {
+            // Walk back over the three strings before "key:".
+            let mut starts = vec![k + 1];
+            let mut at = k;
+            for _ in 0..3 {
+                let start = image[..at].iter().rposition(|&b| b == 0).map_or(0, |z| z + 1);
+                starts.push(start);
+                at = start.saturating_sub(1);
+            }
+            starts.reverse();
+            t.ship = starts.iter().map(|&s| cstr(s).0).collect();
+        }
+        t
+    }
 }
 
 /// The rows of the main menu, in display order.
@@ -142,6 +206,10 @@ pub struct Game {
     hold_for_sound: bool,
     /// Tile animation: the first tile of each tile's animation group.
     anim_start: Vec<u16>,
+    /// Game text from the executable.
+    text: ExeText,
+    /// Tics spent in the current modal window.
+    modal_tics: u32,
     /// Remaining lives, and whether the game is over (0 lives).
     lives: i32,
     game_over: bool,
@@ -201,6 +269,8 @@ impl Game {
             latch: 0,
             hold_for_sound: false,
             anim_start: Vec::new(),
+            text: ExeText::default(),
+            modal_tics: 0,
             lives: START_LIVES,
             game_over: false,
             sounds: Vec::new(),
@@ -255,6 +325,7 @@ impl Game {
             .ok_or("Could not locate tile info in KEEN1.EXE")?;
         self.rng = Rng::from_image(&exe.image);
         self.anim_start = anim_groups(&tileinfo);
+        self.text = ExeText::find(&exe.image);
 
         // Sound effects are optional: without SOUNDS.CK1 the game is silent.
         let sounds = self
@@ -356,6 +427,10 @@ impl Game {
         }
         self.inv.keys = [false; 4];
         let _ = self.open_map();
+        if result == LevelResult::Teleport {
+            self.modal_tics = 0;
+            self.mode = Mode::Teleport { stage: 1, frame: 0, src: None, dst: 2 };
+        }
         if self.inv.parts.iter().all(|&p| p) {
             self.won = true;
             self.exit_reached = true;
@@ -485,6 +560,28 @@ impl Game {
                     Mode::KeensLeft { timer: timer + 1, released: done }
                 };
             }
+            Mode::Statue => {
+                self.render_level();
+                self.draw_statue();
+                if input & !prev & input::STATUS != 0 {
+                    self.mode = Mode::Playing;
+                }
+            }
+            Mode::Ship { pressed } => {
+                self.modal_tics += new_tics;
+                self.render_level();
+                let ready = self.draw_ship();
+                let buttons = input & (input::JUMP | input::POGO | input::FIRE | input::STATUS);
+                // FUN_af2b: wait for a key or button, then for its release.
+                let pressed = pressed || (ready && input & !prev != 0);
+                let released = pressed && buttons == 0;
+                self.mode = if released { Mode::Playing } else { Mode::Ship { pressed } };
+            }
+            Mode::Teleport { stage, frame, src, dst } => {
+                self.modal_tics += new_tics;
+                self.mode = self.teleport_step(stage, frame, src, dst, input);
+                self.render_level();
+            }
             Mode::Playing => {
                 if (input & input::STATUS != 0) && (prev & input::STATUS == 0) && !self.game_over {
                     self.status_ticks = 0;
@@ -534,6 +631,9 @@ impl Game {
         if events.wait_for_sound {
             self.hold_for_sound = true;
         }
+        if events.statue {
+            self.mode = Mode::Statue;
+        }
         match events.result {
             Some(LevelResult::Died) => {
                 self.die_to_map();
@@ -552,6 +652,21 @@ impl Game {
 
     /// Keen pressed a button on an info cell of the map (`FUN_abc2`).
     fn map_code(&mut self, code: u16) {
+        if code == 0x14 {
+            self.modal_tics = 0;
+            self.mode = Mode::Ship { pressed: false };
+            return;
+        }
+        if code & 0x20 != 0 {
+            let src = ((code >> 2) & 3) as usize;
+            let dst = (code & 3) as usize;
+            if (1..=3).contains(&src) && (1..=3).contains(&dst) {
+                self.play_sound("TELEPORTSND");
+                self.modal_tics = 0;
+                self.mode = Mode::Teleport { stage: 0, frame: 0, src: Some(src - 1), dst: dst - 1 };
+            }
+            return;
+        }
         let n = (code & 0xff) as u8;
         if (1..=16).contains(&n) && !self.levels_done[n as usize] {
             self.play_sound("WLDENTERSND");
@@ -758,8 +873,8 @@ impl Game {
         p16(&mut b, 4, flag(inv.parts[3]));
         p16(&mut b, 6, flag(inv.pogo));
         p16(&mut b, 8, flag(inv.parts[1]));
-        for k in 0..4 {
-            p16(&mut b, 10 + k * 2, flag(inv.keys[k]));
+        for (k, &key) in inv.keys.iter().enumerate() {
+            p16(&mut b, 10 + k * 2, flag(key));
         }
         // Level completion (16 levels).
         for i in 0..16 {
@@ -805,8 +920,8 @@ impl Game {
         inv.parts[3] = r16(bytes, 4) != 0;
         inv.pogo = r16(bytes, 6) != 0;
         inv.parts[1] = r16(bytes, 8) != 0;
-        for k in 0..4 {
-            inv.keys[k] = r16(bytes, 10 + k * 2) != 0;
+        for (k, key) in inv.keys.iter_mut().enumerate() {
+            *key = r16(bytes, 10 + k * 2) != 0;
         }
         for i in 0..16 {
             self.levels_done[i + 1] = r16(bytes, 18 + i * 2) != 0;
@@ -824,6 +939,16 @@ impl Game {
         self.map_return = if mx != 0 || my != 0 { Some((mx, my, ri32(bytes, 66), ri32(bytes, 70))) } else { None };
         self.open_map()?;
         Ok(())
+    }
+
+    /// The EGA border (overscan) colour as a palette index: cyan, as in all
+    /// of the original's palette tables, flashing yellow after a Vorticon dies.
+    pub fn border(&self) -> u8 {
+        match self.mode {
+            Mode::Boot => 0,
+            Mode::Playing => self.world.as_ref().and_then(|w| w.border()).unwrap_or(3),
+            _ => 3,
+        }
     }
 
     /// Remaining raygun charges.
@@ -863,7 +988,7 @@ impl Game {
             }
             // Silence on every non-playing screen.
             Mode::Title | Mode::Menu | Mode::Story | Mode::Help => out.fill(0.0),
-            Mode::Playing | Mode::Status | Mode::KeensLeft { .. } => self.fill_sfx(out, sample_rate),
+            _ => self.fill_sfx(out, sample_rate),
         }
     }
 
@@ -959,6 +1084,88 @@ impl Game {
         c.glyph(18, 17, grey);
         c.glyph(25, 17, grey);
         c.text(10, 18, "     PLEASE PRESS A KEY     ", true);
+    }
+
+    /// Advance a teleporter sequence; each animation frame lasts one game
+    /// frame (6 tics), the tile stepping every second frame.
+    fn teleport_step(&mut self, stage: u8, frame: u32, src: Option<usize>, dst: usize, input: u32) -> Mode {
+        if stage == 2 {
+            let held = input & (input::JUMP | input::POGO | input::FIRE) != 0;
+            return if held { Mode::Teleport { stage, frame, src, dst } } else { Mode::Playing };
+        }
+        if self.modal_tics < world::FRAME_TICS as u32 {
+            return Mode::Teleport { stage, frame, src, dst };
+        }
+        self.modal_tics -= world::FRAME_TICS as u32;
+        let cell = if stage == 0 { src.unwrap_or(dst) } else { dst };
+        let (x, y, ice) = TELEPORTERS[cell];
+        let (anim, rest) = if ice { (0x156, 99) } else { (0x152, 0x145) };
+        if let Some(level) = self.level.as_mut() {
+            let i = y as usize * level.width + x as usize;
+            if i < level.tiles.len() {
+                level.tiles[i] = if frame < 16 { anim + ((frame / 2) & 3) as u16 } else { rest };
+            }
+        }
+        if frame < 16 {
+            return Mode::Teleport { stage, frame: frame + 1, src, dst };
+        }
+        if stage == 0 {
+            let (dx, dy, _) = TELEPORTERS[dst];
+            let (kx, ky) = (dx << 12, dy << 12);
+            if let Some(w) = self.world.as_mut() {
+                w.place_keen(kx, ky, kx - 0x9000, ky - 0x3000);
+            }
+            self.map_return = Some((kx, ky, kx - 0x9000, ky - 0x3000));
+            self.sync_camera();
+            return Mode::Teleport { stage: 1, frame: 0, src, dst };
+        }
+        Mode::Teleport { stage: 2, frame, src, dst }
+    }
+
+    /// A Yorp statue's message window: 21x10 interior, lines from column 14.
+    fn draw_statue(&mut self) {
+        let level = self.current_level;
+        let lines = self.text.statues.iter().find(|(l, _)| *l == level).map(|(_, m)| m.clone()).unwrap_or_default();
+        let prompt = self.text.press_enter.clone();
+        let Some(mut c) = self.canvas() else { return };
+        c.centred_frame(21, 10);
+        for (i, line) in lines.iter().enumerate() {
+            c.text(14, 7 + i as i32, line, false);
+        }
+        c.text(24 - prompt.len() as i32 / 2, 16, &prompt, false);
+    }
+
+    /// The ship's window: zooms open to 20x8, shows the missing parts, then
+    /// a spinning cursor after the prompt. Returns true once it waits for a key.
+    fn draw_ship(&mut self) -> bool {
+        let tics = self.modal_tics as usize;
+        let parts = self.inv.parts;
+        let text = self.text.ship.clone();
+        let Some(mut c) = self.canvas() else { return false };
+        if !c.zoom_frame(20, 8, tics) {
+            return false;
+        }
+        if let [msg, go, press, key] = &text[..] {
+            let mut row = 8;
+            for (i, part) in format!("{msg}{go}{press}{key}").split('\n').enumerate() {
+                row = 8 + i as i32;
+                c.text(14, row, part, false);
+            }
+            let open = ui::zoom_steps(20, 8).len();
+            if tics >= open + 15 {
+                let col = 14 + (press.len() + key.len()) as i32;
+                c.glyph(col, row, 9 + ((tics - open - 15) / 6 % 5) as u8);
+            }
+        }
+        // Missing parts by pickup behaviour 11, 12, 13, 14 (tiles 0x141-0x144).
+        let mut col = 17;
+        for (i, have) in parts.iter().enumerate() {
+            if !have {
+                c.tile(col, 88, 0x141 + i);
+                col += 4;
+            }
+        }
+        tics >= ui::zoom_steps(20, 8).len() + 15
     }
 
     /// The "Keens Left" window (`FUN_8fbc`): one little map Keen per life.
@@ -1415,6 +1622,66 @@ mod tests {
         game.tick(0);
         game.tick(input::FIRE);
         assert!(game.on_menu(), "a key returns from help to the menu");
+    }
+
+    fn map_game() -> Option<Game> {
+        game_file("KEEN1.EXE")?;
+        let mut game = Game::new();
+        for name in ["EGAHEAD.CK1", "EGALATCH.CK1", "EGASPRIT.CK1", "KEEN1.EXE", "LEVEL80.CK1", "SOUNDS.CK1"] {
+            game.load_file(name, &game_file(name).unwrap());
+        }
+        game.begin().unwrap();
+        game.mode = Mode::Playing;
+        Some(game)
+    }
+
+    #[test]
+    fn map_teleporters_move_keen_between_their_ends() {
+        let Some(mut game) = map_game() else { return };
+        // Stand on the teleporter at (28,6) and press a button.
+        game.world.as_mut().unwrap().place_keen(28 << 12, 6 << 12, 20 << 12, 3 << 12);
+        let mut saw_teleport = false;
+        for t in 0..400 {
+            game.tick(if t < 10 { input::JUMP } else { 0 });
+            saw_teleport |= matches!(game.mode, Mode::Teleport { .. });
+        }
+        assert!(saw_teleport);
+        assert!(matches!(game.mode, Mode::Playing));
+        let k = game.world.as_ref().unwrap().keen();
+        assert_eq!((k.x >> 12, k.y >> 12), (36, 5), "arrives at the other end");
+    }
+
+    #[test]
+    fn the_ship_shows_its_window_until_a_key() {
+        let Some(mut game) = map_game() else { return };
+        game.world.as_mut().unwrap().place_keen(11 << 12, 39 << 12, 2 << 12, 34 << 12);
+        game.tick(input::JUMP);
+        for _ in 0..10 {
+            game.tick(input::JUMP);
+        }
+        assert!(matches!(game.mode, Mode::Ship { .. }));
+        game.tick(0);
+        for _ in 0..60 {
+            game.tick(0);
+        }
+        assert!(matches!(game.mode, Mode::Ship { .. }), "waits for a key");
+        game.tick(input::STATUS);
+        game.tick(0);
+        assert!(matches!(game.mode, Mode::Playing));
+    }
+
+    #[test]
+    fn game_text_is_read_from_the_executable() {
+        let Some(exe) = game_file("KEEN1.EXE") else { return };
+        let t = ExeText::find(&formats::unpack_pklite(&exe).unwrap().image);
+        let levels: Vec<u8> = t.statues.iter().map(|(l, _)| *l).collect();
+        assert_eq!(levels, [2, 6, 9, 10, 11, 12, 15]);
+        // Statue lines are padded to 20 characters (one original line has 21).
+        assert!(t.statues.iter().all(|(_, m)| m.iter().all(|l| (20..=21).contains(&l.len()))));
+        assert_eq!(t.press_enter.len(), 12);
+        assert_eq!(t.ship.len(), 4);
+        assert_eq!(t.ship[0].matches('\n').count(), 6, "message, 5 blank rows");
+        assert_eq!(t.ship[3], "key:");
     }
 
     #[test]

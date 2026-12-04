@@ -80,21 +80,12 @@ The original layout is the default; Z/X/C are alternatives.
   whose shooting drops a block of tiles onto him.
 - Sleep/wake windows and off-screen culling as in the original.
 
-## Phase 4: Remaining tile behaviours and map features
+## Phase 4: Remaining tile behaviours and map features — done
 
-Done: group tile animation, 0x8f blanks, two-cell sliding doors, the exit walk,
-level 13's teleporter (without its arrival animation), map movement, entering
-with a button, kept position, dead-zone camera, done markers and gates. The map
-and level 1 start are pixel-identical to the original.
-
-Open:
-
-- Yorp-statue message windows.
-- Map teleporters with their 16-frame animation, and the arrival animation
-  after level 13's teleporter.
-- The ship's missing-parts window.
-- The Vorticon death border flash: `World::border` exists, but the shells
-  draw no border yet.
+The map, level 1's start and the ship window are pixel-identical to the
+original in DOSBox. Statue and ship text is read from KEEN1.EXE at run time,
+so no game text is stored in the repository. The EGA border is cyan, flashing
+yellow after a Vorticon dies, in both shells.
 
 Original scope:
 

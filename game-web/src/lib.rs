@@ -75,6 +75,12 @@ impl WebGame {
         self.game.on_menu()
     }
 
+    /// The EGA border colour as CSS `#rrggbb` (it flashes after a Vorticon dies).
+    pub fn border_css(&self) -> String {
+        let [r, g, b] = game_core::EGA_PALETTE[self.game.border() as usize & 15];
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+
     /// Whether the status screen is showing.
     pub fn on_status(&self) -> bool {
         self.game.on_status()

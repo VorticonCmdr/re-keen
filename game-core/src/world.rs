@@ -715,6 +715,16 @@ impl World {
         })
     }
 
+    /// Put Keen at (x, y) and the camera at (cx, cy), all in units, without
+    /// clamping the camera (map teleporters do this).
+    pub fn place_keen(&mut self, x: i32, y: i32, cx: i32, cy: i32) {
+        self.objs[0].x = x;
+        self.objs[0].y = y;
+        self.scroll_x = cx;
+        self.scroll_y = cy;
+        self.update_box(0);
+    }
+
     /// Whether Keen is in his death sequence.
     pub fn is_dying(&self) -> bool {
         self.objs[0].think == Think::KeenDying

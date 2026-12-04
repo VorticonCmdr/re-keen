@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use game_core::{input, Game, EGA_PALETTE, HEIGHT, WIDTH};
+
+/// The EGA overscan border around the picture, in pixels.
+const BORDER: usize = 8;
+const OUT_W: usize = WIDTH + 2 * BORDER;
+const OUT_H: usize = HEIGHT + 2 * BORDER;
 use minifb::{Key, Scale, Window, WindowOptions};
 
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60); // 60 Hz fixed step
@@ -51,8 +56,8 @@ fn main() {
 
     let mut window = Window::new(
         "Commander Keen 1",
-        WIDTH,
-        HEIGHT,
+        OUT_W,
+        OUT_H,
         WindowOptions { scale: Scale::X4, resize: true, ..WindowOptions::default() },
     )
     .expect("failed to open window");
@@ -69,7 +74,7 @@ fn main() {
     };
 
     // Scaled RGB buffer handed to the window.
-    let mut frame = vec![0u32; WIDTH * HEIGHT];
+    let mut frame = vec![0u32; OUT_W * OUT_H];
     let mut accumulator = Duration::ZERO;
     let mut last = Instant::now();
 
@@ -118,13 +123,20 @@ fn main() {
         // Keep roughly 0.1 s of audio queued ahead.
         top_up_audio(&mut game, &ring, sample_rate);
 
-        // Indexed framebuffer -> 0x00RRGGBB.
-        for (dst, &index) in frame.iter_mut().zip(game.framebuffer()) {
+        // Indexed framebuffer -> 0x00RRGGBB, inside the EGA border (overscan).
+        let rgb = |index: u8| {
             let [r, g, b] = EGA_PALETTE[(index & 0x0f) as usize];
-            *dst = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+            (r as u32) << 16 | (g as u32) << 8 | b as u32
+        };
+        frame.fill(rgb(game.border()));
+        for (y, row) in game.framebuffer().chunks(WIDTH).enumerate() {
+            let start = (y + BORDER) * OUT_W + BORDER;
+            for (dst, &index) in frame[start..start + WIDTH].iter_mut().zip(row) {
+                *dst = rgb(index);
+            }
         }
         window
-            .update_with_buffer(&frame, WIDTH, HEIGHT)
+            .update_with_buffer(&frame, OUT_W, OUT_H)
             .expect("failed to present frame");
     }
 }
