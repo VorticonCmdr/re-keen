@@ -52,7 +52,7 @@ test('Original Keen 1 archives decode completely', { skip: !existsSync('game/EGA
   assert.deepEqual(c.errors, []);
   const count = kind => c.assets.filter(a=>a.kind===kind).length;
   assert.equal(count('Tiles'),611); assert.equal(count('Sprites'),119);
-  assert.equal(count('Font'),256); assert.equal(count('Pictures'),21);
+  assert.equal(count('Font'),257); assert.equal(count('Pictures'),21); // 256 glyphs plus the composed sheet
   assert.equal(count('Maps'),19); assert.equal(count('Sounds'),63);
   assert.equal(count('Files'),files.size);
   assert.equal(c.graphics.header.latchPlane,29920);

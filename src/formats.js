@@ -160,7 +160,14 @@ export function readLevel(bytes) {
   check(width > 0 && height > 0 && width * height <= 1024 * 1024, 'Invalid map dimensions');
   check(data.getUint16(4, true) === 2 && planeSize >= width * height * 2 && planeSize % 16 === 0 && 32 + planeSize * 2 <= expanded.length, 'Invalid map planes');
   const plane = offset => Uint16Array.from({ length: width * height }, (_, i) => data.getUint16(offset + i * 2, true));
-  return { width, height, tiles: plane(32), objects: plane(32 + planeSize) };
+  const useful = width * height * 2;
+  return {
+    width, height, tiles: plane(32), objects: plane(32 + planeSize),
+    header: expanded.slice(0, 32),
+    tilePadding: expanded.slice(32 + useful, 32 + planeSize),
+    objectPadding: expanded.slice(32 + planeSize + useful, 32 + planeSize * 2),
+    trailing: expanded.slice(32 + planeSize * 2),
+  };
 }
 
 export function readSounds(bytes) {
@@ -202,6 +209,9 @@ export function soundSamples(sound, sampleRate = 44100) {
 }
 
 const CP437_HIGH = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ';
+const CP437_LOW = ' ☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼';
+// Glyph shown by the PC character generator for a code, including the symbols below 32.
+export function cp437(code) { return code >= 128 ? CP437_HIGH[code - 128] : code < 32 ? CP437_LOW[code] : code === 127 ? '⌂' : String.fromCharCode(code); }
 export function decodeText(bytes) {
   let result = '';
   for (const b of bytes) {
